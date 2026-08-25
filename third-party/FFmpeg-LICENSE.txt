@@ -1,0 +1,12 @@
+FFmpeg licensing notice
+=======================
+
+LanScreen uses an unmodified LGPL shared build of FFmpeg from:
+https://github.com/BtbN/FFmpeg-Builds
+
+FFmpeg is licensed under the GNU Lesser General Public License (LGPL), version
+2.1 or later. The full license and build information included in the downloaded
+archive must be copied alongside every distributed FFmpeg runtime.
+
+License information: https://ffmpeg.org/legal.html
+Corresponding upstream source: https://ffmpeg.org/download.html#get-sources

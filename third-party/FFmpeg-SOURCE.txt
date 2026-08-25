@@ -1,0 +1,13 @@
+FFmpeg runtime source
+=====================
+
+Build project: https://github.com/BtbN/FFmpeg-Builds
+Upstream FFmpeg: https://ffmpeg.org/
+Variant: Windows x86_64, LGPL, shared
+Release tag: autobuild-2026-08-24-13-10
+File: ffmpeg-N-126262-g1019f8f036-win64-lgpl-shared.zip
+SHA-256: 8a0996a0973bb60153dffa72c0c6ee8147011e193ae393edcfc5976219755a74
+
+The build bootstrap downloads this immutable GitHub release asset and refuses
+to use it unless the SHA-256 digest and required gdigrab/h264_mf capabilities
+match.
