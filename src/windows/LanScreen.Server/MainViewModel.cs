@@ -10,13 +10,18 @@ public sealed class MainViewModel : INotifyPropertyChanged
 {
     private readonly ScreenCastController _controller;
 
-    public MainViewModel(ScreenCastController controller)
+    public MainViewModel(
+        ScreenCastController controller,
+        RemoteViewerViewModel remoteViewer)
     {
         _controller = controller ?? throw new ArgumentNullException(nameof(controller));
+        RemoteViewer = remoteViewer ?? throw new ArgumentNullException(nameof(remoteViewer));
         _controller.StateChanged += Controller_StateChanged;
     }
 
     public event PropertyChangedEventHandler? PropertyChanged;
+
+    public RemoteViewerViewModel RemoteViewer { get; }
 
     public string PairCode => _controller.PairCode;
 
