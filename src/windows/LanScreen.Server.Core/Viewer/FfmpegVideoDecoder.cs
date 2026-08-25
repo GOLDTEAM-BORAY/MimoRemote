@@ -4,6 +4,8 @@ namespace LanScreen.Server.Core.Viewer;
 
 public sealed class FfmpegVideoDecoder : IVideoDecoder
 {
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(5);
+
     private readonly string _executablePath;
     private readonly MemoryPool<byte> _memoryPool;
     private readonly IFfmpegDecoderProcessFactory _processFactory;
@@ -14,14 +16,14 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
     private readonly Queue<string> _diagnostics = new(40);
     private readonly TaskCompletionSource _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private IFfmpegDecoderProcess? _process;
+    private Stream? _standardInput;
     private CancellationTokenSource? _readCancellation;
+    private CancellationTokenSource? _writeCancellation;
     private Task _outputTask = Task.CompletedTask;
     private Task _stderrTask = Task.CompletedTask;
     private Task _monitorTask = Task.CompletedTask;
-    private bool _started;
-    private bool _stopRequested;
-    private bool _processDisposed;
-    private bool _disposed;
+    private Task? _stopTask;
+    private DecoderState _state = DecoderState.Created;
 
     public FfmpegVideoDecoder(
         string executablePath,
@@ -51,36 +53,54 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
         {
             lock (_stateGate)
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                if (_started)
+                ObjectDisposedException.ThrowIf(_state == DecoderState.Disposed, this);
+                if (_state != DecoderState.Created)
                 {
                     throw new InvalidOperationException("This decoder instance can only be started once.");
                 }
 
-                _started = true;
+                _state = DecoderState.Starting;
             }
 
             IFfmpegDecoderProcess? process = null;
             try
             {
                 process = _processFactory.Start(_executablePath, FfmpegDecodeCommandBuilder.Build());
+                var standardInput = process.StandardInput;
+                var standardOutput = process.StandardOutput;
+                var standardError = process.StandardError;
                 var readCancellation = new CancellationTokenSource();
+                var writeCancellation = new CancellationTokenSource();
+
                 lock (_stateGate)
                 {
                     _process = process;
+                    _standardInput = standardInput;
                     _readCancellation = readCancellation;
+                    _writeCancellation = writeCancellation;
+                    _state = DecoderState.Running;
                 }
 
-                _stderrTask = DrainStandardErrorAsync(process, readCancellation.Token);
-                _outputTask = ReadOutputAsync(process, metadata, sink, readCancellation.Token);
+                _stderrTask = DrainStandardErrorAsync(process, standardError, readCancellation.Token);
+                _outputTask = ReadOutputAsync(process, standardOutput, metadata, sink, readCancellation.Token);
                 _monitorTask = MonitorProcessAsync(process, _stderrTask);
                 process = null;
             }
             catch (Exception exception)
             {
+                lock (_stateGate)
+                {
+                    _state = DecoderState.Stopping;
+                }
+
                 if (process is not null)
                 {
                     await TerminateAndDisposeAfterFailedStartAsync(process).ConfigureAwait(false);
+                }
+
+                lock (_stateGate)
+                {
+                    _state = DecoderState.Stopped;
                 }
 
                 _completion.TrySetException(exception);
@@ -97,26 +117,34 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
         ReadOnlyMemory<byte> h264,
         CancellationToken cancellationToken)
     {
-        await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        Stream standardInput;
+        CancellationToken stopToken;
+        lock (_stateGate)
         {
-            IFfmpegDecoderProcess process;
-            lock (_stateGate)
+            if (_state != DecoderState.Running || _standardInput is null || _writeCancellation is null)
             {
-                if (!_started || _process is null)
-                {
-                    throw new InvalidOperationException("The decoder has not been started.");
-                }
-
-                if (_stopRequested || _processDisposed)
-                {
-                    throw new InvalidOperationException("The decoder has already stopped.");
-                }
-
-                process = _process;
+                throw new InvalidOperationException("The decoder is not running.");
             }
 
-            await process.StandardInput.WriteAsync(h264, cancellationToken).ConfigureAwait(false);
+            standardInput = _standardInput;
+            stopToken = _writeCancellation.Token;
+        }
+
+        using var linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            stopToken);
+        await _writeGate.WaitAsync(linkedCancellation.Token).ConfigureAwait(false);
+        try
+        {
+            lock (_stateGate)
+            {
+                if (_state != DecoderState.Running)
+                {
+                    throw new OperationCanceledException(linkedCancellation.Token);
+                }
+            }
+
+            await standardInput.WriteAsync(h264, linkedCancellation.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -126,98 +154,50 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
 
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
+        var stopTask = await BeginStopAsync(cancellationToken).ConfigureAwait(false);
+        await stopTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        var stopTask = await BeginStopAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await stopTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_stateGate)
+            {
+                _state = DecoderState.Disposed;
+            }
+        }
+    }
+
+    private async Task<Task> BeginStopAsync(CancellationToken cancellationToken)
+    {
         await _lifecycleGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            IFfmpegDecoderProcess? process;
-            CancellationTokenSource? readCancellation;
-            bool exitedBeforeStop;
             lock (_stateGate)
             {
-                if (_processDisposed)
+                if (_state == DecoderState.Disposed)
                 {
-                    return;
+                    return _stopTask ?? Task.CompletedTask;
                 }
 
-                process = _process;
-                readCancellation = _readCancellation;
-                if (process is null)
+                if (_stopTask is not null)
                 {
-                    _stopRequested = true;
-                    _completion.TrySetResult();
-                    return;
+                    return _stopTask;
                 }
 
-                exitedBeforeStop = process.HasExited && !_completion.Task.IsCompleted;
-                _stopRequested = true;
-            }
-
-            readCancellation?.Cancel();
-
-            Exception? stopError = null;
-            await _writeGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-            try
-            {
-                process.StandardInput.Close();
-            }
-            catch (Exception exception)
-            {
-                stopError = exception;
-            }
-            finally
-            {
-                _writeGate.Release();
-            }
-
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.KillProcessTree();
-                }
-
-                await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                stopError ??= exception;
-            }
-
-            await Task.WhenAll(_outputTask, _stderrTask, _monitorTask).ConfigureAwait(false);
-            var unexpectedExitError = exitedBeforeStop
-                ? CreateUnexpectedExitException(process)
-                : null;
-
-            try
-            {
-                await process.DisposeAsync().ConfigureAwait(false);
-            }
-            catch (Exception exception)
-            {
-                stopError ??= exception;
-            }
-
-            lock (_stateGate)
-            {
-                _processDisposed = true;
-                _process = null;
-                _readCancellation = null;
-            }
-
-            readCancellation?.Dispose();
-
-            if (unexpectedExitError is not null)
-            {
-                _completion.TrySetException(unexpectedExitError);
-            }
-            else if (stopError is not null)
-            {
-                _completion.TrySetException(stopError);
-                throw stopError;
-            }
-            else
-            {
-                _completion.TrySetResult();
+                _state = DecoderState.Stopping;
+                _stopTask = StopCoreAsync(
+                    _process,
+                    _standardInput,
+                    _readCancellation,
+                    _writeCancellation);
+                return _stopTask;
             }
         }
         finally
@@ -226,24 +206,112 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
         }
     }
 
-    public async ValueTask DisposeAsync()
+    private async Task StopCoreAsync(
+        IFfmpegDecoderProcess? process,
+        Stream? standardInput,
+        CancellationTokenSource? readCancellation,
+        CancellationTokenSource? writeCancellation)
     {
-        lock (_stateGate)
+        if (process is null)
         {
-            if (_disposed)
+            lock (_stateGate)
             {
-                return;
+                _state = DecoderState.Stopped;
+            }
+
+            _completion.TrySetResult();
+            return;
+        }
+
+        var exitedBeforeStop = process.HasExited && !_completion.Task.IsCompleted;
+        Exception? stopError = null;
+
+        TryCancel(readCancellation, ref stopError);
+        TryCancel(writeCancellation, ref stopError);
+        TryClose(standardInput, ref stopError);
+        TryKill(process, ref stopError);
+
+        try
+        {
+            await process.WaitForExitAsync(CancellationToken.None)
+                .WaitAsync(ShutdownTimeout).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            stopError ??= exception;
+            TryKill(process, ref stopError);
+        }
+
+        try
+        {
+            await Task.WhenAll(_outputTask, _stderrTask, _monitorTask)
+                .WaitAsync(ShutdownTimeout).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            stopError ??= exception;
+        }
+
+        var unexpectedExitError = exitedBeforeStop
+            ? CreateUnexpectedExitException(process)
+            : null;
+
+        var writeGateAcquired = false;
+        try
+        {
+            writeGateAcquired = await _writeGate.WaitAsync(ShutdownTimeout).ConfigureAwait(false);
+            if (!writeGateAcquired)
+            {
+                stopError ??= new TimeoutException("A pending FFmpeg stdin write did not stop in time.");
+            }
+        }
+        catch (Exception exception)
+        {
+            stopError ??= exception;
+        }
+        finally
+        {
+            if (writeGateAcquired)
+            {
+                _writeGate.Release();
             }
         }
 
-        await StopAsync(CancellationToken.None).ConfigureAwait(false);
-        lock (_stateGate)
+        try
         {
-            _disposed = true;
+            await process.DisposeAsync().AsTask()
+                .WaitAsync(ShutdownTimeout).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            stopError ??= exception;
         }
 
-        _writeGate.Dispose();
-        _lifecycleGate.Dispose();
+        lock (_stateGate)
+        {
+            _process = null;
+            _standardInput = null;
+            _readCancellation = null;
+            _writeCancellation = null;
+            _state = DecoderState.Stopped;
+        }
+
+        readCancellation?.Dispose();
+        writeCancellation?.Dispose();
+
+        if (unexpectedExitError is not null)
+        {
+            _completion.TrySetException(unexpectedExitError);
+        }
+        else if (stopError is not null)
+        {
+            _completion.TrySetException(stopError);
+            throw stopError;
+        }
+        else
+        {
+            _completion.TrySetResult();
+        }
     }
 
     private static void ValidateFrameSize(StreamMetadata metadata)
@@ -263,6 +331,7 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
 
     private async Task ReadOutputAsync(
         IFfmpegDecoderProcess process,
+        Stream standardOutput,
         StreamMetadata metadata,
         IDecodedFrameSink sink,
         CancellationToken cancellationToken)
@@ -272,7 +341,7 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
             while (true)
             {
                 var frame = await RawFrameReader.ReadAsync(
-                    process.StandardOutput,
+                    standardOutput,
                     metadata.Width,
                     metadata.Height,
                     _memoryPool,
@@ -307,11 +376,12 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
 
     private async Task DrainStandardErrorAsync(
         IFfmpegDecoderProcess process,
+        TextReader standardError,
         CancellationToken cancellationToken)
     {
         try
         {
-            while (await process.StandardError.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+            while (await standardError.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
             {
                 lock (_diagnosticsGate)
                 {
@@ -341,14 +411,14 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
         {
             await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
             await stderrTask.ConfigureAwait(false);
-            if (!IsStopRequested())
+            if (!IsStoppingOrStopped())
             {
                 SignalFailure(CreateUnexpectedExitException(process), process);
             }
         }
         catch (Exception exception)
         {
-            if (!IsStopRequested())
+            if (!IsStoppingOrStopped())
             {
                 SignalFailure(new IOException("Failed while monitoring the FFmpeg decoder process.", exception), process);
             }
@@ -372,11 +442,11 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
         return new IOException(message);
     }
 
-    private bool IsStopRequested()
+    private bool IsStoppingOrStopped()
     {
         lock (_stateGate)
         {
-            return _stopRequested;
+            return _state is DecoderState.Stopping or DecoderState.Stopped or DecoderState.Disposed;
         }
     }
 
@@ -388,15 +458,42 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
         }
 
         CancellationTokenSource? readCancellation;
+        CancellationTokenSource? writeCancellation;
+        Stream? standardInput;
         lock (_stateGate)
         {
             readCancellation = _readCancellation;
+            writeCancellation = _writeCancellation;
+            standardInput = _standardInput;
         }
 
-        readCancellation?.Cancel();
+        Exception? ignored = null;
+        TryCancel(readCancellation, ref ignored);
+        TryCancel(writeCancellation, ref ignored);
+        TryClose(standardInput, ref ignored);
+        TryKill(process, ref ignored);
+    }
+
+    private static async Task TerminateAndDisposeAfterFailedStartAsync(
+        IFfmpegDecoderProcess process)
+    {
+        Exception? ignored = null;
+        Stream? standardInput = null;
         try
         {
-            process.StandardInput.Close();
+            standardInput = process.StandardInput;
+        }
+        catch (Exception)
+        {
+        }
+
+        TryClose(standardInput, ref ignored);
+        TryKill(process, ref ignored);
+
+        try
+        {
+            await process.WaitForExitAsync(CancellationToken.None)
+                .WaitAsync(ShutdownTimeout).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -404,32 +501,62 @@ public sealed class FfmpegVideoDecoder : IVideoDecoder
 
         try
         {
-            if (!process.HasExited)
-            {
-                process.KillProcessTree();
-            }
+            await process.DisposeAsync().AsTask()
+                .WaitAsync(ShutdownTimeout).ConfigureAwait(false);
         }
         catch (Exception)
         {
         }
     }
 
-    private static async Task TerminateAndDisposeAfterFailedStartAsync(
-        IFfmpegDecoderProcess process)
+    private static void TryCancel(
+        CancellationTokenSource? cancellation,
+        ref Exception? error)
     {
         try
         {
-            process.StandardInput.Close();
+            cancellation?.Cancel();
+        }
+        catch (Exception exception)
+        {
+            error ??= exception;
+        }
+    }
+
+    private static void TryClose(Stream? stream, ref Exception? error)
+    {
+        try
+        {
+            stream?.Close();
+        }
+        catch (Exception exception)
+        {
+            error ??= exception;
+        }
+    }
+
+    private static void TryKill(IFfmpegDecoderProcess process, ref Exception? error)
+    {
+        try
+        {
             if (!process.HasExited)
             {
                 process.KillProcessTree();
             }
-
-            await process.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
         }
-        finally
+        catch (Exception exception)
         {
-            await process.DisposeAsync().ConfigureAwait(false);
+            error ??= exception;
         }
+    }
+
+    private enum DecoderState
+    {
+        Created,
+        Starting,
+        Running,
+        Stopping,
+        Stopped,
+        Disposed,
     }
 }

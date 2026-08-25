@@ -130,6 +130,117 @@ public sealed class FfmpegVideoDecoderTests
         }
     }
 
+    [Fact]
+    public async Task StopAsyncTerminatesProcessWhileStandardInputWriteIsBlocked()
+    {
+        var input = new BlockingWriteStream();
+        var process = new FakeDecoderProcess(standardInput: input, onKill: input.ReleaseFirstWrite);
+        var decoder = CreateDecoder(process);
+        Task? writeTask = null;
+        Task? stopTask = null;
+
+        try
+        {
+            await decoder.StartAsync(DefaultMetadata, new DisposingSink(), CancellationToken.None);
+            writeTask = decoder.WriteAsync(new byte[] { 1 }, CancellationToken.None).AsTask();
+            await input.FirstWriteStarted;
+
+            stopTask = decoder.StopAsync();
+            await stopTask.WaitAsync(TimeSpan.FromMilliseconds(250));
+
+            Assert.True(process.KillCalled);
+            Assert.True(process.DisposeCalled);
+            Assert.True(writeTask.IsCompleted);
+        }
+        finally
+        {
+            input.ReleaseFirstWrite();
+            if (writeTask is not null)
+            {
+                await IgnoreFailureAsync(writeTask);
+            }
+
+            if (stopTask is not null)
+            {
+                await IgnoreFailureAsync(stopTask);
+            }
+
+            await decoder.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task StopAsyncBeforeStartMakesDecoderTerminal()
+    {
+        var process = new FakeDecoderProcess();
+        var factory = new SingleProcessFactory(process);
+        await using var decoder = CreateDecoder(factory);
+
+        await decoder.StopAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => decoder.StartAsync(DefaultMetadata, new DisposingSink(), CancellationToken.None));
+        Assert.Equal(0, factory.StartCount);
+        Assert.True(decoder.Completion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task ConcurrentStartAndDisposeCannotLeaveOwnedProcessRunning()
+    {
+        var process = new FakeDecoderProcess();
+        using var factory = new BlockingProcessFactory(process);
+        var decoder = CreateDecoder(factory);
+
+        var startTask = Task.Run(
+            () => decoder.StartAsync(DefaultMetadata, new DisposingSink(), CancellationToken.None));
+        await factory.StartEntered;
+        var disposeTask = decoder.DisposeAsync().AsTask();
+        factory.ReleaseStart();
+
+        await startTask;
+        await disposeTask;
+
+        Assert.True(process.KillCalled);
+        Assert.True(process.DisposeCalled);
+        Assert.True(decoder.Completion.IsCompletedSuccessfully);
+    }
+
+    [Fact]
+    public async Task FailedStartStillKillsWaitsAndDisposesWhenStdinCloseThrows()
+    {
+        var process = new FailedStartProcess();
+        var decoder = new FfmpegVideoDecoder(
+            "C:\\tools\\ffmpeg.exe",
+            MemoryPool<byte>.Shared,
+            new FixedProcessFactory(process));
+
+        try
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => decoder.StartAsync(DefaultMetadata, new DisposingSink(), CancellationToken.None));
+
+            Assert.True(process.CloseCalled);
+            Assert.True(process.KillCalled);
+            Assert.True(process.WaitCalled);
+            Assert.True(process.DisposeCalled);
+        }
+        finally
+        {
+            await IgnoreFailureAsync(decoder.DisposeAsync().AsTask());
+        }
+    }
+
+    private static async Task IgnoreFailureAsync(Task task)
+    {
+        try
+        {
+            await task;
+        }
+        catch (Exception)
+        {
+        }
+    }
+
     private static FfmpegVideoDecoder CreateDecoder(FakeDecoderProcess process)
     {
         return CreateDecoder(new SingleProcessFactory(process));
@@ -172,11 +283,58 @@ public sealed class FfmpegVideoDecoderTests
         }
     }
 
+    private sealed class BlockingProcessFactory : IFfmpegDecoderProcessFactory, IDisposable
+    {
+        private readonly FakeDecoderProcess _process;
+        private readonly ManualResetEventSlim _release = new(initialState: false);
+        private readonly TaskCompletionSource _startEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public BlockingProcessFactory(FakeDecoderProcess process)
+        {
+            _process = process;
+        }
+
+        public Task StartEntered => _startEntered.Task;
+
+        public IFfmpegDecoderProcess Start(string executablePath, IReadOnlyList<string> arguments)
+        {
+            _startEntered.TrySetResult();
+            _release.Wait();
+            return _process;
+        }
+
+        public void ReleaseStart()
+        {
+            _release.Set();
+        }
+
+        public void Dispose()
+        {
+            _release.Dispose();
+        }
+    }
+
+    private sealed class FixedProcessFactory : IFfmpegDecoderProcessFactory
+    {
+        private readonly IFfmpegDecoderProcess _process;
+
+        public FixedProcessFactory(IFfmpegDecoderProcess process)
+        {
+            _process = process;
+        }
+
+        public IFfmpegDecoderProcess Start(string executablePath, IReadOnlyList<string> arguments)
+        {
+            return _process;
+        }
+    }
+
     private sealed class FakeDecoderProcess : IFfmpegDecoderProcess
     {
         private readonly TaskCompletionSource _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly bool _delayFirstWaitUntilSecond;
         private readonly bool _throwIfExitCodeReadAfterDispose;
+        private readonly Action? _onKill;
         private bool _hasExited;
         private int _exitCode;
         private int _waitCount;
@@ -186,13 +344,15 @@ public sealed class FfmpegVideoDecoderTests
             Stream? standardOutput = null,
             TextReader? standardError = null,
             bool delayFirstWaitUntilSecond = false,
-            bool throwIfExitCodeReadAfterDispose = false)
+            bool throwIfExitCodeReadAfterDispose = false,
+            Action? onKill = null)
         {
             StandardInput = standardInput ?? new MemoryStream();
             StandardOutput = standardOutput ?? new CancellationBlockingStream();
             StandardError = standardError ?? TextReader.Null;
             _delayFirstWaitUntilSecond = delayFirstWaitUntilSecond;
             _throwIfExitCodeReadAfterDispose = throwIfExitCodeReadAfterDispose;
+            _onKill = onKill;
         }
 
         public Stream StandardInput { get; }
@@ -225,6 +385,7 @@ public sealed class FfmpegVideoDecoderTests
         public void KillProcessTree()
         {
             KillCalled = true;
+            _onKill?.Invoke();
             Exit(-1);
         }
 
@@ -244,6 +405,73 @@ public sealed class FfmpegVideoDecoderTests
             await StandardInput.DisposeAsync();
             await StandardOutput.DisposeAsync();
             StandardError.Dispose();
+        }
+    }
+
+    private sealed class FailedStartProcess : IFfmpegDecoderProcess
+    {
+        private readonly ThrowingCloseStream _standardInput;
+
+        public FailedStartProcess()
+        {
+            _standardInput = new ThrowingCloseStream(() => CloseCalled = true);
+        }
+
+        public Stream StandardInput => _standardInput;
+
+        public Stream StandardOutput => throw new InvalidOperationException("Decoder output is unavailable.");
+
+        public TextReader StandardError => TextReader.Null;
+
+        public bool HasExited { get; private set; }
+
+        public int ExitCode => -1;
+
+        public bool CloseCalled { get; private set; }
+
+        public bool KillCalled { get; private set; }
+
+        public bool WaitCalled { get; private set; }
+
+        public bool DisposeCalled { get; private set; }
+
+        public Task WaitForExitAsync(CancellationToken cancellationToken)
+        {
+            WaitCalled = true;
+            return Task.CompletedTask;
+        }
+
+        public void KillProcessTree()
+        {
+            KillCalled = true;
+            HasExited = true;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            DisposeCalled = true;
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class ThrowingCloseStream : MemoryStream
+    {
+        private readonly Action _onClose;
+
+        public ThrowingCloseStream(Action onClose)
+        {
+            _onClose = onClose;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _onClose();
+                throw new IOException("stdin close failed");
+            }
+
+            base.Dispose(disposing);
         }
     }
 
