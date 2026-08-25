@@ -5,4 +5,7 @@
   <ItemGroup>
     <ProjectReference Include="../LanScreen.Protocol/LanScreen.Protocol.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
 </Project>
