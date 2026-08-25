@@ -35,9 +35,7 @@ public sealed class RemotePairingClient : IRemotePairingClient
             {
                 HttpStatusCode.OK => await ReadSuccessAsync(response, timeoutSource.Token),
                 HttpStatusCode.Unauthorized => new RemotePairingResult(RemotePairingStatus.InvalidCode),
-                HttpStatusCode.TooManyRequests => new RemotePairingResult(
-                    RemotePairingStatus.RateLimited,
-                    RetryAfter: GetRetryAfter(response)),
+                HttpStatusCode.TooManyRequests => await ReadRateLimitAsync(response, timeoutSource.Token),
                 _ => new RemotePairingResult(
                     RemotePairingStatus.ConnectionFailed,
                     Diagnostic: $"Pairing endpoint returned HTTP {(int)response.StatusCode}."),
@@ -87,6 +85,29 @@ public sealed class RemotePairingClient : IRemotePairingClient
         }
     }
 
+    private static async Task<RemotePairingResult> ReadRateLimitAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var payload = await response.Content.ReadFromJsonAsync<RateLimitResponse>(
+                cancellationToken: cancellationToken);
+            if (payload?.RetryAfter is { } retryAfter)
+            {
+                return new RemotePairingResult(RemotePairingStatus.RateLimited, RetryAfter: retryAfter);
+            }
+        }
+        catch (JsonException)
+        {
+        }
+        catch (NotSupportedException)
+        {
+        }
+
+        return new RemotePairingResult(RemotePairingStatus.RateLimited, RetryAfter: GetRetryAfter(response));
+    }
+
     private static DateTimeOffset? GetRetryAfter(HttpResponseMessage response)
     {
         var retryAfter = response.Headers.RetryAfter;
@@ -99,4 +120,6 @@ public sealed class RemotePairingClient : IRemotePairingClient
             ? DateTimeOffset.UtcNow.Add(delay)
             : null;
     }
+
+    private sealed record RateLimitResponse(DateTimeOffset? RetryAfter);
 }

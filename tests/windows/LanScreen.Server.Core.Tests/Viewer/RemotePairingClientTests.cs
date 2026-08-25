@@ -38,6 +38,20 @@ public sealed class RemotePairingClientTests
         Assert.Null(result.Token);
     }
 
+    [Fact]
+    public async Task PairAsyncMapsServerRetryAfterPayload()
+    {
+        var client = new RemotePairingClient(new HttpClient(
+            new RecordingHttpMessageHandler(
+                HttpStatusCode.TooManyRequests,
+                """{"error":"rate_limited","retryAfter":"2026-08-25T00:01:00+00:00"}""")));
+
+        var result = await client.PairAsync(Settings(), CancellationToken.None);
+
+        Assert.Equal(RemotePairingStatus.RateLimited, result.Status);
+        Assert.Equal(new DateTimeOffset(2026, 8, 25, 0, 1, 0, TimeSpan.Zero), result.RetryAfter);
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("{" )]
