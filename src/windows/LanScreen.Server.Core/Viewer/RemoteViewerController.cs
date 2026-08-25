@@ -13,7 +13,7 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
     private readonly IVideoDecoderFactory _decoderFactory;
     private readonly object _gate = new();
     private Session? _session;
-    private CancellationTokenSource? _pairingCancellation;
+    private ConnectAttempt? _connectAttempt;
     private Task? _disconnectTask;
     private RemoteViewerState _state = RemoteViewerState.Disconnected;
     private string _statusText = string.Empty;
@@ -59,14 +59,14 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
 
     public bool IsConnected => State == RemoteViewerState.Streaming;
 
-    public async Task<bool> ConnectAsync(
+    public Task<bool> ConnectAsync(
         RemoteConnectionSettings settings,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(settings);
         cancellationToken.ThrowIfCancellationRequested();
 
-        CancellationTokenSource pairingCancellation;
+        ConnectAttempt attempt;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposeRequested, this);
@@ -74,123 +74,143 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
                 or RemoteViewerState.Connecting
                 or RemoteViewerState.Streaming
                 or RemoteViewerState.Stopping
-                || _pairingCancellation is not null
+                || _connectAttempt is not null
                 || _session is not null)
             {
-                return false;
+                return Task.FromResult(false);
             }
 
-            pairingCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            _pairingCancellation = pairingCancellation;
+            attempt = new ConnectAttempt(
+                CancellationTokenSource.CreateLinkedTokenSource(cancellationToken));
+            attempt.RunTask = RunConnectAttemptAsync(attempt, settings);
+            _connectAttempt = attempt;
+            _disconnectTask = null;
             _state = RemoteViewerState.Pairing;
+            _statusText = string.Empty;
         }
 
+        attempt.Activation.TrySetResult();
         RaiseStateChanged();
-        RemotePairingResult pairing;
+        return attempt.Result.Task;
+    }
+
+    private async Task RunConnectAttemptAsync(
+        ConnectAttempt attempt,
+        RemoteConnectionSettings settings)
+    {
+        await attempt.Activation.Task.ConfigureAwait(false);
+        var connected = false;
+        var cancellationTransferred = false;
         try
         {
-            pairing = await _pairingClient.PairAsync(settings, pairingCancellation.Token)
-                .ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (pairingCancellation.IsCancellationRequested)
-        {
-            FinishCancelledPairing(pairingCancellation);
-            return false;
-        }
+            RemotePairingResult pairing;
+            try
+            {
+                pairing = await _pairingClient.PairAsync(settings, attempt.Cancellation.Token)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (attempt.Cancellation.IsCancellationRequested)
+            {
+                return;
+            }
+            catch
+            {
+                SetAttemptFailure(attempt, ConnectionFailureStatus);
+                return;
+            }
 
-        if (pairingCancellation.IsCancellationRequested)
-        {
-            FinishCancelledPairing(pairingCancellation);
-            return false;
-        }
+            if (attempt.Cancellation.IsCancellationRequested)
+            {
+                return;
+            }
 
-        var effectiveStatus = pairing.Status == RemotePairingStatus.Success
-            && string.IsNullOrWhiteSpace(pairing.Token)
-                ? RemotePairingStatus.InvalidResponse
-                : pairing.Status;
-        if (effectiveStatus != RemotePairingStatus.Success)
-        {
+            var effectiveStatus = pairing.Status == RemotePairingStatus.Success
+                && string.IsNullOrWhiteSpace(pairing.Token)
+                    ? RemotePairingStatus.InvalidResponse
+                    : pairing.Status;
+            if (effectiveStatus != RemotePairingStatus.Success)
+            {
+                SetAttemptFailure(attempt, PairingStatusText(effectiveStatus));
+                return;
+            }
+
+            var frames = new LatestFrameQueue();
+            IVideoDecoder decoder;
+            try
+            {
+                decoder = _decoderFactory.Create();
+            }
+            catch
+            {
+                await frames.DisposeAsync().ConfigureAwait(false);
+                SetAttemptFailure(attempt, DecoderFailureStatus);
+                return;
+            }
+
+            var session = new Session(this, attempt.Cancellation, frames, decoder);
+            if (attempt.Cancellation.IsCancellationRequested)
+            {
+                await CleanupUnpublishedSessionAsync(session).ConfigureAwait(false);
+                return;
+            }
+
+            Task streamRun;
+            try
+            {
+                streamRun = _streamClient.RunAsync(
+                    settings.StreamUri,
+                    pairing.Token!,
+                    session.Sink,
+                    attempt.Cancellation.Token);
+            }
+            catch
+            {
+                await CleanupUnpublishedSessionAsync(session).ConfigureAwait(false);
+                SetAttemptFailure(attempt, ConnectionFailureStatus);
+                return;
+            }
+
+            session.StreamTask = ObserveStreamAsync(
+                session,
+                streamRun,
+                session.Activation.Task);
+            var published = false;
             lock (_gate)
             {
-                if (ReferenceEquals(_pairingCancellation, pairingCancellation))
+                if (ReferenceEquals(_connectAttempt, attempt)
+                    && !attempt.Cancellation.IsCancellationRequested
+                    && _session is null)
                 {
-                    _pairingCancellation = null;
+                    _session = session;
+                    _state = RemoteViewerState.Connecting;
+                    _statusText = string.Empty;
+                    published = true;
+                    cancellationTransferred = true;
                 }
             }
 
-            pairingCancellation.Dispose();
-            SetState(RemoteViewerState.Failed, PairingStatusText(effectiveStatus));
-            return false;
-        }
+            session.Activation.TrySetResult();
+            if (!published)
+            {
+                await IgnoreFailureAsync(streamRun).ConfigureAwait(false);
+                await CleanupUnpublishedSessionAsync(session).ConfigureAwait(false);
+                return;
+            }
 
-        var frames = new LatestFrameQueue();
-        IVideoDecoder decoder;
-        try
+            RaiseStateChanged();
+            connected = await session.MetadataReady.Task.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (attempt.Cancellation.IsCancellationRequested)
         {
-            decoder = _decoderFactory.Create();
         }
         catch
         {
-            lock (_gate)
-            {
-                if (ReferenceEquals(_pairingCancellation, pairingCancellation))
-                {
-                    _pairingCancellation = null;
-                }
-            }
-
-            await frames.DisposeAsync().ConfigureAwait(false);
-            pairingCancellation.Dispose();
-            throw;
+            SetAttemptFailure(attempt, ConnectionFailureStatus);
         }
-
-        var session = new Session(pairingCancellation, frames, decoder);
-        var published = false;
-        lock (_gate)
+        finally
         {
-            if (ReferenceEquals(_pairingCancellation, pairingCancellation)
-                && !pairingCancellation.IsCancellationRequested)
-            {
-                _pairingCancellation = null;
-                _session = session;
-                _disconnectTask = null;
-                _state = RemoteViewerState.Connecting;
-                published = true;
-            }
-            else if (ReferenceEquals(_pairingCancellation, pairingCancellation))
-            {
-                _pairingCancellation = null;
-            }
+            FinishConnectAttempt(attempt, connected, cancellationTransferred);
         }
-
-        if (!published)
-        {
-            await decoder.DisposeAsync().ConfigureAwait(false);
-            await frames.DisposeAsync().ConfigureAwait(false);
-            pairingCancellation.Dispose();
-            return false;
-        }
-
-        RaiseStateChanged();
-        Task streamRun;
-        try
-        {
-            streamRun = _streamClient.RunAsync(
-                settings.StreamUri,
-                pairing.Token!,
-                this,
-                pairingCancellation.Token);
-        }
-        catch (Exception exception)
-        {
-            session.StreamTask = Task.FromException(exception);
-            session.MetadataReady.TrySetResult(false);
-            FailStream(session, exception);
-            return false;
-        }
-
-        session.StreamTask = ObserveStreamAsync(session, streamRun);
-        return await session.MetadataReady.Task.ConfigureAwait(false);
     }
 
     public ValueTask<DecodedFrame> ReadFrameAsync(CancellationToken cancellationToken)
@@ -205,7 +225,7 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         return queue.ReadAsync(cancellationToken);
     }
 
-    public async ValueTask OnMetadataAsync(
+    public ValueTask OnMetadataAsync(
         StreamMetadata metadata,
         CancellationToken cancellationToken)
     {
@@ -215,6 +235,25 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         {
             session = _session
                 ?? throw new InvalidOperationException("There is no active viewer session.");
+        }
+
+        return OnMetadataAsync(session, metadata, cancellationToken);
+    }
+
+    private async ValueTask OnMetadataAsync(
+        Session session,
+        StreamMetadata metadata,
+        CancellationToken cancellationToken)
+    {
+        await session.Activation.Task.ConfigureAwait(false);
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_session, session)
+                || session.Cancellation.IsCancellationRequested)
+            {
+                return;
+            }
+
             if (_state != RemoteViewerState.Connecting || session.MetadataStarted)
             {
                 throw new RemoteStreamException(
@@ -228,7 +267,7 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         if (metadata.ProtocolVersion != VideoPacketCodec.CurrentVersion)
         {
             var exception = new RemoteStreamException(
-                RemoteStreamFailure.InvalidMetadata,
+                RemoteStreamFailure.ProtocolMismatch,
                 $"Unsupported protocol version: {metadata.ProtocolVersion}.");
             FailSession(session, "上游协议版本不兼容");
             throw exception;
@@ -271,7 +310,7 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         RaiseStateChanged();
     }
 
-    public async ValueTask OnPacketAsync(
+    public ValueTask OnPacketAsync(
         VideoPacket packet,
         CancellationToken cancellationToken)
     {
@@ -281,6 +320,25 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         {
             session = _session
                 ?? throw new InvalidOperationException("There is no active viewer session.");
+        }
+
+        return OnPacketAsync(session, packet, cancellationToken);
+    }
+
+    private async ValueTask OnPacketAsync(
+        Session session,
+        VideoPacket packet,
+        CancellationToken cancellationToken)
+    {
+        await session.Activation.Task.ConfigureAwait(false);
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_session, session)
+                || session.Cancellation.IsCancellationRequested)
+            {
+                return;
+            }
+
             if (_state != RemoteViewerState.Streaming)
             {
                 throw new InvalidOperationException("The remote viewer is not streaming.");
@@ -309,9 +367,10 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
 
     public Task DisconnectAsync(CancellationToken cancellationToken = default)
     {
+        ConnectAttempt? attempt;
         Session? session;
         Task cleanupTask;
-        TaskCompletionSource? cleanupCompletion = null;
+        TaskCompletionSource activation;
         lock (_gate)
         {
             if (_disconnectTask is { IsCompleted: false })
@@ -322,59 +381,86 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
                     : cleanupTask;
             }
 
+            attempt = _connectAttempt;
             session = _session;
-            if (session is null)
+            if (attempt is null && session is null)
             {
-                _pairingCancellation?.Cancel();
                 _state = RemoteViewerState.Disconnected;
+                _statusText = string.Empty;
                 return Task.CompletedTask;
             }
 
             _state = RemoteViewerState.Stopping;
-            cleanupCompletion = new TaskCompletionSource(
+            activation = new TaskCompletionSource(
                 TaskCreationOptions.RunContinuationsAsynchronously);
-            cleanupTask = cleanupCompletion.Task;
+            cleanupTask = DisconnectCoreAsync(attempt, session, activation.Task);
             _disconnectTask = cleanupTask;
         }
 
+        TryCancel(attempt?.Cancellation);
+        if (session is not null)
+        {
+            TryCancel(session.Cancellation);
+            session.MetadataReady.TrySetResult(false);
+        }
+
+        activation.TrySetResult();
         RaiseStateChanged();
-        _ = DisconnectCoreAndSignalAsync(session, cleanupCompletion);
         return cancellationToken.CanBeCanceled
             ? cleanupTask.WaitAsync(cancellationToken)
             : cleanupTask;
     }
 
-    private async Task DisconnectCoreAndSignalAsync(
-        Session session,
-        TaskCompletionSource completion)
+    private async Task DisconnectCoreAsync(
+        ConnectAttempt? attempt,
+        Session? session,
+        Task activation)
     {
-        try
+        await activation.ConfigureAwait(false);
+        var failures = new List<Exception>();
+        if (attempt is not null)
         {
-            session.Cancellation.Cancel();
-            session.MetadataReady.TrySetResult(false);
-            await IgnoreCancellationAsync(session.StreamTask).ConfigureAwait(false);
-            await session.Decoder.StopAsync(CancellationToken.None).ConfigureAwait(false);
-            await IgnoreFailureAsync(session.DecoderCompletionTask).ConfigureAwait(false);
-            await session.Decoder.DisposeAsync().ConfigureAwait(false);
-            await session.Frames.DisposeAsync().ConfigureAwait(false);
-            session.Cancellation.Dispose();
+            await CaptureFailureAsync(failures, () => attempt.RunTask).ConfigureAwait(false);
+        }
 
-            lock (_gate)
+        if (session is not null)
+        {
+            await CaptureFailureAsync(failures, () => session.StreamTask).ConfigureAwait(false);
+            await CaptureFailureAsync(
+                    failures,
+                    () => session.Decoder.StopAsync(CancellationToken.None))
+                .ConfigureAwait(false);
+            await CaptureFailureAsync(
+                    failures,
+                    () => session.Decoder.DisposeAsync().AsTask())
+                .ConfigureAwait(false);
+            await CaptureFailureAsync(failures, () => session.DecoderCompletionTask)
+                .ConfigureAwait(false);
+            await CaptureFailureAsync(failures, () => session.Frames.DisposeAsync().AsTask())
+                .ConfigureAwait(false);
+            CaptureFailure(failures, session.Cancellation.Dispose);
+        }
+
+        lock (_gate)
+        {
+            if (ReferenceEquals(_connectAttempt, attempt))
             {
-                if (ReferenceEquals(_session, session))
-                {
-                    _session = null;
-                    _state = RemoteViewerState.Disconnected;
-                    _statusText = string.Empty;
-                }
+                _connectAttempt = null;
             }
 
-            RaiseStateChanged();
-            completion.TrySetResult();
+            if (ReferenceEquals(_session, session))
+            {
+                _session = null;
+            }
+
+            _state = RemoteViewerState.Disconnected;
+            _statusText = string.Empty;
         }
-        catch (Exception exception)
+
+        RaiseStateChanged();
+        if (failures.Count > 0)
         {
-            completion.TrySetException(exception);
+            throw new InvalidOperationException("One or more viewer resources failed to stop.");
         }
     }
 
@@ -382,19 +468,18 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
     {
         lock (_gate)
         {
-            if (_disposeRequested)
-            {
-                return;
-            }
-
             _disposeRequested = true;
         }
 
         await DisconnectAsync().ConfigureAwait(false);
     }
 
-    private async Task ObserveStreamAsync(Session session, Task streamRun)
+    private async Task ObserveStreamAsync(
+        Session session,
+        Task streamRun,
+        Task activation)
     {
+        await activation.ConfigureAwait(false);
         Exception? failure = null;
         try
         {
@@ -464,12 +549,14 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
 
     private void FailStream(Session session, Exception? exception)
     {
-        var status = exception is RemoteStreamException
+        var status = exception is RemoteStreamException remoteException
+            ? remoteException.Failure switch
             {
-                Failure: RemoteStreamFailure.ViewerBusy,
+                RemoteStreamFailure.ViewerBusy => "上游电脑已有其他设备正在观看",
+                RemoteStreamFailure.ProtocolMismatch => "上游协议版本不兼容",
+                _ => ConnectionFailureStatus,
             }
-                ? "上游电脑已有其他设备正在观看"
-                : ConnectionFailureStatus;
+            : ConnectionFailureStatus;
         FailSession(session, status);
     }
 
@@ -492,33 +579,60 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         RaiseStateChanged();
     }
 
-    private void SetState(RemoteViewerState state, string statusText)
+    private void SetAttemptFailure(ConnectAttempt attempt, string statusText)
     {
+        var changed = false;
         lock (_gate)
         {
-            _state = state;
-            _statusText = statusText;
+            if (ReferenceEquals(_connectAttempt, attempt)
+                && _state != RemoteViewerState.Stopping)
+            {
+                _state = RemoteViewerState.Failed;
+                _statusText = statusText;
+                changed = true;
+            }
         }
 
-        RaiseStateChanged();
+        if (changed)
+        {
+            RaiseStateChanged();
+        }
     }
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 
-    private void FinishCancelledPairing(CancellationTokenSource cancellation)
+    private void FinishConnectAttempt(
+        ConnectAttempt attempt,
+        bool connected,
+        bool cancellationTransferred)
     {
+        var changed = false;
         lock (_gate)
         {
-            if (ReferenceEquals(_pairingCancellation, cancellation))
+            if (ReferenceEquals(_connectAttempt, attempt))
             {
-                _pairingCancellation = null;
-                _state = RemoteViewerState.Disconnected;
-                _statusText = string.Empty;
+                _connectAttempt = null;
+                if (!cancellationTransferred
+                    && attempt.Cancellation.IsCancellationRequested
+                    && _state != RemoteViewerState.Stopping)
+                {
+                    _state = RemoteViewerState.Disconnected;
+                    _statusText = string.Empty;
+                    changed = true;
+                }
             }
         }
 
-        cancellation.Dispose();
-        RaiseStateChanged();
+        if (!cancellationTransferred)
+        {
+            attempt.Cancellation.Dispose();
+        }
+
+        attempt.Result.TrySetResult(connected);
+        if (changed)
+        {
+            RaiseStateChanged();
+        }
     }
 
     private static string PairingStatusText(RemotePairingStatus status) => status switch
@@ -531,15 +645,13 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         _ => string.Empty,
     };
 
-    private static async Task IgnoreCancellationAsync(Task task)
+    private static async Task CleanupUnpublishedSessionAsync(Session session)
     {
-        try
-        {
-            await task.ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-        }
+        TryCancel(session.Cancellation);
+        session.MetadataReady.TrySetResult(false);
+        session.Activation.TrySetResult();
+        await IgnoreFailureAsync(session.Decoder.DisposeAsync().AsTask()).ConfigureAwait(false);
+        await IgnoreFailureAsync(session.Frames.DisposeAsync().AsTask()).ConfigureAwait(false);
     }
 
     private static async Task IgnoreFailureAsync(Task task)
@@ -553,9 +665,54 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         }
     }
 
+    private static async Task CaptureFailureAsync(
+        ICollection<Exception> failures,
+        Func<Task> action)
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            failures.Add(exception);
+        }
+    }
+
+    private static void CaptureFailure(
+        ICollection<Exception> failures,
+        Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception exception)
+        {
+            failures.Add(exception);
+        }
+    }
+
+    private static void TryCancel(CancellationTokenSource? cancellation)
+    {
+        if (cancellation is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
     private sealed class Session
     {
         public Session(
+            RemoteViewerController owner,
             CancellationTokenSource cancellation,
             LatestFrameQueue frames,
             IVideoDecoder decoder)
@@ -563,6 +720,7 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
             Cancellation = cancellation;
             Frames = frames;
             Decoder = decoder;
+            Sink = new SessionSink(owner, this);
         }
 
         public CancellationTokenSource Cancellation { get; }
@@ -570,6 +728,11 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         public LatestFrameQueue Frames { get; }
 
         public IVideoDecoder Decoder { get; }
+
+        public IScreenStreamSink Sink { get; }
+
+        public TaskCompletionSource Activation { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public TaskCompletionSource<bool> MetadataReady { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -583,5 +746,45 @@ public sealed class RemoteViewerController : IRemoteViewerController, IScreenStr
         public int Height { get; set; }
 
         public bool MetadataStarted { get; set; }
+    }
+
+    private sealed class ConnectAttempt
+    {
+        public ConnectAttempt(CancellationTokenSource cancellation)
+        {
+            Cancellation = cancellation;
+        }
+
+        public CancellationTokenSource Cancellation { get; }
+
+        public TaskCompletionSource Activation { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public TaskCompletionSource<bool> Result { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task RunTask { get; set; } = Task.CompletedTask;
+    }
+
+    private sealed class SessionSink : IScreenStreamSink
+    {
+        private readonly RemoteViewerController _owner;
+        private readonly Session _session;
+
+        public SessionSink(RemoteViewerController owner, Session session)
+        {
+            _owner = owner;
+            _session = session;
+        }
+
+        public ValueTask OnMetadataAsync(
+            StreamMetadata metadata,
+            CancellationToken cancellationToken) =>
+            _owner.OnMetadataAsync(_session, metadata, cancellationToken);
+
+        public ValueTask OnPacketAsync(
+            VideoPacket packet,
+            CancellationToken cancellationToken) =>
+            _owner.OnPacketAsync(_session, packet, cancellationToken);
     }
 }

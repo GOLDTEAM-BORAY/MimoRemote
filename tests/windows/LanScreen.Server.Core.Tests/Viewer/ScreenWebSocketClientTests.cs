@@ -77,6 +77,21 @@ public sealed class ScreenWebSocketClientTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
     }
 
+    [Fact]
+    public async Task RunAsyncMapsUnsupportedProtocolVersionToProtocolMismatch()
+    {
+        await using var fixture = await PingServerFixture.StartAsync(protocolVersion: 2);
+
+        var exception = await Assert.ThrowsAsync<RemoteStreamException>(() =>
+            new ScreenWebSocketClient().RunAsync(
+                fixture.StreamUri,
+                "token",
+                new RecordingSink(),
+                CancellationToken.None));
+
+        Assert.Equal(RemoteStreamFailure.ProtocolMismatch, exception.Failure);
+    }
+
     private sealed class RecordingSink : IScreenStreamSink
     {
         public event Action? PacketReceived;
@@ -159,7 +174,7 @@ public sealed class ScreenWebSocketClientTests
 
         public Uri StreamUri { get; private set; }
 
-        public static async Task<PingServerFixture> StartAsync()
+        public static async Task<PingServerFixture> StartAsync(int protocolVersion = 1)
         {
             var builder = CreateLoopbackBuilder();
             var application = builder.Build();
@@ -169,7 +184,9 @@ public sealed class ScreenWebSocketClientTests
             {
                 Assert.Equal("Bearer token", context.Request.Headers.Authorization.ToString());
                 using var socket = await context.WebSockets.AcceptWebSocketAsync();
-                await SendTextAsync(socket, """{"type":"metadata","protocolVersion":1,"width":1920,"height":1080,"framesPerSecond":5,"bitRate":6000000,"codec":"video/avc"}""");
+                await SendTextAsync(
+                    socket,
+                    $$"""{"type":"metadata","protocolVersion":{{protocolVersion}},"width":1920,"height":1080,"framesPerSecond":5,"bitRate":6000000,"codec":"video/avc"}""");
                 await SendTextAsync(socket, """{"type":"ping"}""");
                 fixture.Pong.TrySetResult(await ReceiveTextAsync(socket, context.RequestAborted));
             });

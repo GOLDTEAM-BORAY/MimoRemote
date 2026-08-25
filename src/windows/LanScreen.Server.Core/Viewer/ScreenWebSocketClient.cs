@@ -211,8 +211,14 @@ public sealed class ScreenWebSocketClient : IScreenWebSocketClient
         var bitRate = GetRequiredInt32(root, "bitRate");
         var codec = GetRequiredString(root, "codec");
 
-        if (protocolVersion != VideoPacketCodec.CurrentVersion
-            || width <= 0
+        if (protocolVersion != VideoPacketCodec.CurrentVersion)
+        {
+            throw new RemoteStreamException(
+                RemoteStreamFailure.ProtocolMismatch,
+                "The screen stream protocol version is not supported.");
+        }
+
+        if (width <= 0
             || height <= 0
             || width % 2 != 0
             || height % 2 != 0

@@ -5,6 +5,7 @@ public enum RemoteStreamFailure
     AuthenticationRejected,
     ViewerBusy,
     ConnectionFailed,
+    ProtocolMismatch,
     InvalidMetadata,
     InvalidPacket,
     UnexpectedClose,

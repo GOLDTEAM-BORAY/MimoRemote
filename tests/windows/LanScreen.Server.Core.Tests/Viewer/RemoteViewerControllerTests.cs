@@ -177,11 +177,14 @@ public sealed class RemoteViewerControllerTests
         var connect = controller.ConnectAsync(Settings(), CancellationToken.None);
         await pairing.Started;
 
-        await controller.DisconnectAsync();
+        var disconnect = controller.DisconnectAsync();
+        await pairing.CancellationObserved;
+        var returnedBeforePairingStopped = disconnect.IsCompleted;
         pairing.Release(new RemotePairingResult(RemotePairingStatus.ConnectionFailed));
 
+        await disconnect;
+        Assert.False(returnedBeforePairingStopped);
         Assert.False(await connect.WaitAsync(TimeSpan.FromSeconds(2)));
-        Assert.True(pairing.CancellationObserved);
         Assert.Equal(RemoteViewerState.Disconnected, controller.State);
     }
 
@@ -236,6 +239,25 @@ public sealed class RemoteViewerControllerTests
         Assert.False(connected);
         Assert.Equal(RemoteViewerState.Failed, controller.State);
         Assert.Equal("上游电脑已有其他设备正在观看", controller.StatusText);
+    }
+
+    [Fact]
+    public async Task ProtocolMismatchStreamFailureUsesProtocolStatus()
+    {
+        var stream = new FakeStreamClient
+        {
+            InitialRunFailure = new RemoteStreamException(
+                RemoteStreamFailure.ProtocolMismatch,
+                "protocol mismatch"),
+        };
+        await using var controller = CreateController(
+            new FakePairingClient(RemotePairingStatus.Success, "token"),
+            stream,
+            new FakeDecoder());
+
+        Assert.False(await controller.ConnectAsync(Settings(), CancellationToken.None));
+        Assert.Equal(RemoteViewerState.Failed, controller.State);
+        Assert.Equal("上游协议版本不兼容", controller.StatusText);
     }
 
     [Fact]
@@ -306,7 +328,7 @@ public sealed class RemoteViewerControllerTests
         var error = await Assert.ThrowsAsync<RemoteStreamException>(() =>
             stream.DeliverMetadataAsync(incompatible));
 
-        Assert.Equal(RemoteStreamFailure.InvalidMetadata, error.Failure);
+        Assert.Equal(RemoteStreamFailure.ProtocolMismatch, error.Failure);
         Assert.False(await connect);
         Assert.False(decoder.Started);
         Assert.Equal("上游协议版本不兼容", controller.StatusText);
@@ -396,18 +418,23 @@ public sealed class RemoteViewerControllerTests
     {
         var decoder = new FakeDecoder();
         var factory = new BlockingDecoderFactory(decoder);
+        var stream = new FakeStreamClient();
         await using var controller = CreateControllerWithFactory(
             new FakePairingClient(RemotePairingStatus.Success, "token"),
-            new FakeStreamClient(),
+            stream,
             factory);
         var connect = Task.Run(() => controller.ConnectAsync(Settings(), CancellationToken.None));
         await factory.Entered;
 
-        await controller.DisconnectAsync();
+        var disconnect = controller.DisconnectAsync();
+        var returnedBeforeFactoryStopped = disconnect.IsCompleted;
         factory.Release();
 
+        await disconnect.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.False(returnedBeforeFactoryStopped);
         Assert.False(await connect.WaitAsync(TimeSpan.FromSeconds(2)));
         Assert.Equal(1, decoder.DisposeCount);
+        Assert.Equal(0, stream.RunCount);
         Assert.Equal(RemoteViewerState.Disconnected, controller.State);
     }
 
@@ -436,6 +463,156 @@ public sealed class RemoteViewerControllerTests
         Assert.True(secondDecoder.DeliverFrame(secondFrame));
 
         Assert.Same(secondFrame, await controller.ReadFrameAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DisconnectWaitsForStreamLaunchWindowBeforeReturning()
+    {
+        var stream = new BlockingLaunchStreamClient();
+        var decoder = new FakeDecoder();
+        await using var controller = CreateController(
+            new FakePairingClient(RemotePairingStatus.Success, "token"),
+            stream,
+            decoder);
+        var connect = Task.Run(() => controller.ConnectAsync(Settings(), CancellationToken.None));
+        await stream.LaunchEntered;
+
+        var disconnect = controller.DisconnectAsync();
+
+        var returnedBeforeLaunchStopped = disconnect.IsCompleted;
+        stream.ReleaseLaunch();
+        await disconnect.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.False(returnedBeforeLaunchStopped);
+        Assert.False(await connect.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.True(stream.CancellationObserved);
+        Assert.Equal(1, decoder.DisposeCount);
+        Assert.Equal(RemoteViewerState.Disconnected, controller.State);
+    }
+
+    [Fact]
+    public async Task StaleMetadataFromPreviousSessionCannotStartNewDecoder()
+    {
+        var firstDecoder = new FakeDecoder();
+        var secondDecoder = new FakeDecoder();
+        var stream = new FakeStreamClient();
+        await using var controller = CreateControllerWithFactory(
+            new FakePairingClient(RemotePairingStatus.Success, "token"),
+            stream,
+            new SequenceDecoderFactory(firstDecoder, secondDecoder));
+        var firstConnect = controller.ConnectAsync(Settings(), CancellationToken.None);
+        await stream.DeliverMetadataAsync(DefaultMetadata);
+        await firstConnect;
+        await controller.DisconnectAsync();
+        var secondConnect = controller.ConnectAsync(Settings(), CancellationToken.None);
+        await stream.WaitForRunAsync(2);
+
+        await stream.DeliverMetadataForRunAsync(0, DefaultMetadata);
+
+        Assert.False(secondDecoder.Started);
+        await stream.DeliverMetadataForRunAsync(1, DefaultMetadata);
+        Assert.True(await secondConnect);
+    }
+
+    [Fact]
+    public async Task StalePacketFromPreviousSessionCannotWriteNewDecoder()
+    {
+        var firstDecoder = new FakeDecoder();
+        var secondDecoder = new FakeDecoder();
+        var stream = new FakeStreamClient();
+        await using var controller = CreateControllerWithFactory(
+            new FakePairingClient(RemotePairingStatus.Success, "token"),
+            stream,
+            new SequenceDecoderFactory(firstDecoder, secondDecoder));
+        var firstConnect = controller.ConnectAsync(Settings(), CancellationToken.None);
+        await stream.DeliverMetadataAsync(DefaultMetadata);
+        await firstConnect;
+        await controller.DisconnectAsync();
+        var secondConnect = controller.ConnectAsync(Settings(), CancellationToken.None);
+        await stream.DeliverMetadataAsync(DefaultMetadata);
+        await secondConnect;
+
+        await stream.DeliverPacketForRunAsync(0, KeyFramePacket);
+
+        Assert.Equal(0, secondDecoder.WriteCount);
+        await stream.DeliverPacketForRunAsync(1, KeyFramePacket);
+        Assert.Equal(1, secondDecoder.WriteCount);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task CleanupFailureStillDisposesResourcesAndAllowsReconnect(
+        bool stopFails,
+        bool disposeFails)
+    {
+        var firstDecoder = new FakeDecoder
+        {
+            StopFailure = stopFails ? new IOException("stop secret 123456") : null,
+            DisposeFailure = disposeFails ? new IOException("dispose secret token") : null,
+        };
+        var secondDecoder = new FakeDecoder();
+        var stream = new FakeStreamClient();
+        await using var controller = CreateControllerWithFactory(
+            new FakePairingClient(RemotePairingStatus.Success, "token"),
+            stream,
+            new SequenceDecoderFactory(firstDecoder, secondDecoder));
+        var firstConnect = controller.ConnectAsync(Settings(), CancellationToken.None);
+        await stream.DeliverMetadataAsync(DefaultMetadata);
+        await firstConnect;
+
+        var cleanupError = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            controller.DisconnectAsync());
+
+        Assert.Equal("One or more viewer resources failed to stop.", cleanupError.Message);
+        Assert.DoesNotContain("123456", cleanupError.Message);
+        Assert.DoesNotContain("token", cleanupError.Message);
+        Assert.Equal(1, firstDecoder.DisposeCount);
+        Assert.Equal(RemoteViewerState.Disconnected, controller.State);
+        var secondConnect = controller.ConnectAsync(Settings(), CancellationToken.None);
+        await stream.DeliverMetadataAsync(DefaultMetadata);
+        Assert.True(await secondConnect);
+    }
+
+    [Fact]
+    public async Task ThrowingPairingClientFailsCleanlyAndAllowsReconnect()
+    {
+        var pairing = new SequencePairingClient(
+            new HttpRequestException("pair code 123456 leaked"),
+            new RemotePairingResult(RemotePairingStatus.Success, "token"));
+        var stream = new FakeStreamClient();
+        await using var controller = CreateController(pairing, stream, new FakeDecoder());
+
+        Assert.False(await controller.ConnectAsync(Settings(), CancellationToken.None));
+        Assert.Equal(RemoteViewerState.Failed, controller.State);
+        Assert.Equal(
+            "无法连接上游电脑，请检查双方 IP、热点设备隔离和 Windows 专用网络防火墙",
+            controller.StatusText);
+
+        var reconnect = controller.ConnectAsync(Settings(), CancellationToken.None);
+        await stream.DeliverMetadataAsync(DefaultMetadata);
+        Assert.True(await reconnect);
+    }
+
+    [Fact]
+    public async Task ThrowingDecoderFactoryFailsCleanlyAndAllowsReconnect()
+    {
+        var decoder = new FakeDecoder();
+        var factory = new ThrowOnceDecoderFactory(
+            new IOException("factory token 123456 leaked"),
+            decoder);
+        var stream = new FakeStreamClient();
+        await using var controller = CreateControllerWithFactory(
+            new FakePairingClient(RemotePairingStatus.Success, "token"),
+            stream,
+            factory);
+
+        Assert.False(await controller.ConnectAsync(Settings(), CancellationToken.None));
+        Assert.Equal(RemoteViewerState.Failed, controller.State);
+        Assert.Equal("视频解码失败", controller.StatusText);
+
+        var reconnect = controller.ConnectAsync(Settings(), CancellationToken.None);
+        await stream.DeliverMetadataAsync(DefaultMetadata);
+        Assert.True(await reconnect);
     }
 
     private static RemoteConnectionSettings Settings() =>
@@ -504,19 +681,21 @@ public sealed class RemoteViewerControllerTests
     private sealed class BlockingPairingClient : IRemotePairingClient
     {
         private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _cancellationObserved =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource<RemotePairingResult> _result =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task Started => _started.Task;
 
-        public bool CancellationObserved { get; private set; }
+        public Task CancellationObserved => _cancellationObserved.Task;
 
         public async Task<RemotePairingResult> PairAsync(
             RemoteConnectionSettings settings,
             CancellationToken cancellationToken)
         {
             _started.TrySetResult();
-            using var registration = cancellationToken.Register(() => CancellationObserved = true);
+            using var registration = cancellationToken.Register(() => _cancellationObserved.TrySetResult());
             return await _result.Task;
         }
 
@@ -527,6 +706,7 @@ public sealed class RemoteViewerControllerTests
     {
         private readonly SemaphoreSlim _started = new(0);
         private readonly object _gate = new();
+        private readonly List<StreamRun> _runs = [];
         private IScreenStreamSink? _sink;
         private CancellationToken _cancellationToken;
         private TaskCompletionSource? _runCompletion;
@@ -537,7 +717,7 @@ public sealed class RemoteViewerControllerTests
             ? Task.CompletedTask
             : WaitForStartAsync();
 
-        public bool CancellationObserved { get; private set; }
+        public bool CancellationObserved => _cancellationToken.IsCancellationRequested;
 
         public int RunCount { get; private set; }
 
@@ -553,11 +733,11 @@ public sealed class RemoteViewerControllerTests
                 _cancellationToken = cancellationToken;
                 _runCompletion = new TaskCompletionSource(
                     TaskCreationOptions.RunContinuationsAsynchronously);
+                _runs.Add(new StreamRun(sink, cancellationToken, _runCompletion));
                 RunCount++;
             }
 
             _started.Release();
-            using var registration = cancellationToken.Register(() => CancellationObserved = true);
             try
             {
                 if (InitialRunFailure is not null)
@@ -587,6 +767,46 @@ public sealed class RemoteViewerControllerTests
             await sink.OnMetadataAsync(metadata, cancellationToken);
         }
 
+        public Task DeliverMetadataForRunAsync(int runIndex, StreamMetadata metadata)
+        {
+            StreamRun run;
+            lock (_gate)
+            {
+                run = _runs[runIndex];
+            }
+
+            return run.Sink.OnMetadataAsync(metadata, run.CancellationToken).AsTask();
+        }
+
+        public Task DeliverPacketForRunAsync(int runIndex, VideoPacket packet)
+        {
+            StreamRun run;
+            lock (_gate)
+            {
+                run = _runs[runIndex];
+            }
+
+            return run.Sink.OnPacketAsync(packet, run.CancellationToken).AsTask();
+        }
+
+        public async Task WaitForRunAsync(int expectedCount)
+        {
+            while (true)
+            {
+                lock (_gate)
+                {
+                    if (_runs.Count >= expectedCount)
+                    {
+                        return;
+                    }
+                }
+
+                await _started.WaitAsync();
+                _started.Release();
+                await Task.Yield();
+            }
+        }
+
         public void CompleteRun()
         {
             lock (_gate)
@@ -608,6 +828,36 @@ public sealed class RemoteViewerControllerTests
             await _started.WaitAsync();
             _started.Release();
         }
+
+        private sealed record StreamRun(
+            IScreenStreamSink Sink,
+            CancellationToken CancellationToken,
+            TaskCompletionSource Completion);
+    }
+
+    private sealed class BlockingLaunchStreamClient : IScreenWebSocketClient
+    {
+        private readonly TaskCompletionSource _launchEntered =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim _releaseLaunch = new();
+
+        public Task LaunchEntered => _launchEntered.Task;
+
+        public bool CancellationObserved { get; private set; }
+
+        public Task RunAsync(
+            Uri streamUri,
+            string token,
+            IScreenStreamSink sink,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.Register(() => CancellationObserved = true);
+            _launchEntered.TrySetResult();
+            _releaseLaunch.Wait();
+            return Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+
+        public void ReleaseLaunch() => _releaseLaunch.Set();
     }
 
     private sealed class FakeDecoder : IVideoDecoder
@@ -629,6 +879,10 @@ public sealed class RemoteViewerControllerTests
         public Exception? StartFailure { get; init; }
 
         public Exception? CompletionFailureOnStart { get; init; }
+
+        public Exception? StopFailure { get; init; }
+
+        public Exception? DisposeFailure { get; init; }
 
         public int WriteCount { get; private set; }
 
@@ -672,14 +926,18 @@ public sealed class RemoteViewerControllerTests
             Stopped = true;
             StopCount++;
             _completion.TrySetResult();
-            return Task.CompletedTask;
+            return StopFailure is null
+                ? Task.CompletedTask
+                : Task.FromException(StopFailure);
         }
 
         public ValueTask DisposeAsync()
         {
             DisposeCount++;
             _completion.TrySetResult();
-            return ValueTask.CompletedTask;
+            return DisposeFailure is null
+                ? ValueTask.CompletedTask
+                : ValueTask.FromException(DisposeFailure);
         }
 
         public void FailCompletion(Exception exception) =>
@@ -725,5 +983,49 @@ public sealed class RemoteViewerControllerTests
         }
 
         public void Release() => _release.Set();
+    }
+
+    private sealed class SequencePairingClient : IRemotePairingClient
+    {
+        private readonly Queue<object> _results;
+
+        public SequencePairingClient(params object[] results)
+        {
+            _results = new Queue<object>(results);
+        }
+
+        public Task<RemotePairingResult> PairAsync(
+            RemoteConnectionSettings settings,
+            CancellationToken cancellationToken)
+        {
+            var result = _results.Dequeue();
+            return result is Exception exception
+                ? Task.FromException<RemotePairingResult>(exception)
+                : Task.FromResult((RemotePairingResult)result);
+        }
+    }
+
+    private sealed class ThrowOnceDecoderFactory : IVideoDecoderFactory
+    {
+        private readonly Exception _exception;
+        private readonly IVideoDecoder _decoder;
+        private bool _thrown;
+
+        public ThrowOnceDecoderFactory(Exception exception, IVideoDecoder decoder)
+        {
+            _exception = exception;
+            _decoder = decoder;
+        }
+
+        public IVideoDecoder Create()
+        {
+            if (!_thrown)
+            {
+                _thrown = true;
+                throw _exception;
+            }
+
+            return _decoder;
+        }
     }
 }
