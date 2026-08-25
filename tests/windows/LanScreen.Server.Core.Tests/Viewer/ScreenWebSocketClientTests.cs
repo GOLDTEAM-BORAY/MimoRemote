@@ -114,14 +114,14 @@ public sealed class ScreenWebSocketClientTests
         }
     }
 
-    private sealed class ViewerHostFixture : IAsyncDisposable
+    internal sealed class ViewerHostFixture : IAsyncDisposable
     {
         private ViewerHostFixture(ScreenCastHost host, string token)
         {
             Host = host;
             Token = token;
             StreamUri = new UriBuilder(host.BaseAddress) { Scheme = "ws", Path = "/stream" }.Uri;
-            RemoteConnectionSettings = new RemoteConnectionSettings(IPAddress.Loopback, StreamUri.Port, "123456");
+            ConnectionSettings = new RemoteConnectionSettings(IPAddress.Loopback, StreamUri.Port, "123456");
         }
 
         public ScreenCastHost Host { get; }
@@ -130,7 +130,7 @@ public sealed class ScreenWebSocketClientTests
 
         public Uri StreamUri { get; }
 
-        public RemoteConnectionSettings RemoteConnectionSettings { get; }
+        public RemoteConnectionSettings ConnectionSettings { get; }
 
         public static async Task<ViewerHostFixture> StartAsync()
         {

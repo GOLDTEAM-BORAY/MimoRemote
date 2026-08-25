@@ -9,6 +9,7 @@ public partial class MainWindow : Window
     private readonly MainViewModel _viewModel;
     private readonly IRemoteViewerController _remoteViewerController;
     private ViewerWindow? _viewerWindow;
+    private IReadOnlyList<string> _pendingStartupWarnings = [];
     private bool _allowClose;
 
     public MainWindow(
@@ -40,16 +41,47 @@ public partial class MainWindow : Window
         Show();
         WindowState = WindowState.Normal;
         Activate();
+        ShowPendingStartupWarnings();
     }
 
     public async Task PrepareForExitAsync()
     {
-        if (_viewerWindow is not null)
+        try
         {
-            await _viewerWindow.CloseAsync();
+            if (_viewerWindow is not null)
+            {
+                await _viewerWindow.CloseAsync();
+            }
+        }
+        finally
+        {
+            _allowClose = true;
+        }
+    }
+
+    public void SetStartupWarnings(IReadOnlyList<string> warnings)
+    {
+        ArgumentNullException.ThrowIfNull(warnings);
+        _pendingStartupWarnings = Array.AsReadOnly(warnings
+            .Where(warning => !string.IsNullOrWhiteSpace(warning))
+            .Distinct(StringComparer.Ordinal)
+            .ToArray());
+    }
+
+    public void ShowPendingStartupWarnings()
+    {
+        if (_pendingStartupWarnings.Count == 0)
+        {
+            return;
         }
 
-        _allowClose = true;
+        var warnings = _pendingStartupWarnings;
+        _pendingStartupWarnings = [];
+        System.Windows.MessageBox.Show(
+            string.Join(Environment.NewLine, warnings),
+            "BorayMstsc",
+            MessageBoxButton.OK,
+            MessageBoxImage.Warning);
     }
 
     private async void StartButton_Click(object sender, RoutedEventArgs e)

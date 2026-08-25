@@ -84,8 +84,14 @@ public sealed class ScreenCastHost : IScreenCastHost
         var application = _application;
         _application = null;
         _baseAddress = null;
-        await application.StopAsync(cancellationToken).ConfigureAwait(false);
-        await application.DisposeAsync().ConfigureAwait(false);
+        try
+        {
+            await application.StopAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            await application.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     public async ValueTask DisposeAsync()

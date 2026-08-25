@@ -17,8 +17,6 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="16" />
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="16" />
-            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -140,12 +138,7 @@
             </Grid>
         </Border>
 
-        <Border Grid.Row="6" Padding="16" CornerRadius="10" Background="#FFF7E6" BorderBrush="#F0D49A" BorderThickness="1">
-            <TextBlock Text="安全提示：画面仅在当前热点局域网内传输，应用层未单独加密。请为手机热点启用 WPA2/WPA3 密码，不要允许陌生设备接入。"
-                       TextWrapping="Wrap" LineHeight="21" FontSize="13" Foreground="#735516" />
-        </Border>
-
-        <Grid Grid.Row="8">
+        <Grid Grid.Row="6">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />

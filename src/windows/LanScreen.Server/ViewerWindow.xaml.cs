@@ -58,19 +58,13 @@ public partial class ViewerWindow : Window
 
     private void Window_Loaded(object sender, RoutedEventArgs e)
     {
-        if (_framePumpTask is not null)
-        {
-            return;
-        }
-
         if (_controller.State != RemoteViewerState.Streaming)
         {
             ShowDisconnectedOverlay();
             return;
         }
 
-        _framePumpCancellation = new CancellationTokenSource();
-        _framePumpTask = PumpFramesAsync(_framePumpCancellation.Token);
+        _ = RestartFramePumpAsync();
     }
 
     private async Task PumpFramesAsync(CancellationToken cancellationToken)
@@ -173,13 +167,47 @@ public partial class ViewerWindow : Window
 
     private void HandleControllerStateChanged()
     {
-        if (_controller.State == RemoteViewerState.Streaming || _closeTask is not null)
+        if (_closeTask is not null)
         {
+            return;
+        }
+
+        if (_controller.State == RemoteViewerState.Streaming)
+        {
+            _ = RestartFramePumpAsync();
             return;
         }
 
         StopFramePump();
         ShowDisconnectedOverlay();
+    }
+
+    private async Task RestartFramePumpAsync()
+    {
+        var previousPump = _framePumpTask;
+        if (previousPump is not null)
+        {
+            try
+            {
+                await previousPump;
+            }
+            catch (Exception exception)
+            {
+                DiagnosticLog.Write(exception);
+            }
+        }
+
+        if (_closed
+            || _closeTask is not null
+            || _controller.State != RemoteViewerState.Streaming)
+        {
+            return;
+        }
+
+        _framePumpCancellation?.Dispose();
+        _framePumpCancellation = new CancellationTokenSource();
+        DisconnectedOverlay.Visibility = Visibility.Collapsed;
+        _framePumpTask = PumpFramesAsync(_framePumpCancellation.Token);
     }
 
     private void StopFramePump()
@@ -200,7 +228,9 @@ public partial class ViewerWindow : Window
             return;
         }
 
-        DisconnectedText.Text = "连接已断开";
+        DisconnectedText.Text = _viewModel.IsReconnecting
+            ? "连接已断开，正在自动重连…"
+            : "连接已断开";
         DisconnectedOverlay.Visibility = Visibility.Visible;
     }
 

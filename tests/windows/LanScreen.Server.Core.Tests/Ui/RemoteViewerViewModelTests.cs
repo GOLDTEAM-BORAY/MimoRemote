@@ -82,6 +82,109 @@ public sealed class RemoteViewerViewModelTests
         Assert.Equal("未连接", viewModel.StatusText);
     }
 
+    [Fact]
+    public async Task UnexpectedDisconnectReconnectsWithTheLastValidatedSettings()
+    {
+        var retryRequested = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var controller = new FakeRemoteViewerController();
+        var viewModel = ConnectedViewModel(
+            controller,
+            (_, _) =>
+            {
+                retryRequested.TrySetResult();
+                return Task.CompletedTask;
+            });
+        await viewModel.ConnectAsync();
+
+        controller.Fail("连接已断开");
+        await retryRequested.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await controller.WaitForConnectCountAsync(2);
+
+        Assert.Equal(2, controller.ConnectCount);
+        Assert.Equal("192.168.43.20", controller.LastSettings!.Address.ToString());
+        Assert.Equal("123456", controller.LastSettings.PairCode);
+    }
+
+    [Fact]
+    public async Task ManualDisconnectCancelsPendingReconnectAndPreventsFurtherAttempts()
+    {
+        var delayStarted = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var controller = new FakeRemoteViewerController();
+        var viewModel = ConnectedViewModel(
+            controller,
+            async (_, cancellationToken) =>
+            {
+                delayStarted.TrySetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            });
+        await viewModel.ConnectAsync();
+        controller.Fail("连接已断开");
+        await delayStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+
+        await viewModel.DisconnectAsync();
+        await Task.Delay(50);
+
+        Assert.Equal(1, controller.ConnectCount);
+        Assert.Equal(RemoteViewerState.Disconnected, controller.State);
+        Assert.False(viewModel.IsReconnecting);
+    }
+
+    [Fact]
+    public async Task AutomaticDisconnectReconnectsButManualDisconnectDoesNot()
+    {
+        var controller = new FakeRemoteViewerController();
+        var viewModel = ConnectedViewModel(
+            controller,
+            (_, _) => Task.CompletedTask);
+        await viewModel.ConnectAsync();
+
+        await viewModel.HandleAutomaticDisconnectAsync(CancellationToken.None);
+        await controller.WaitForConnectCountAsync(2);
+        await viewModel.DisconnectAsync();
+        await Task.Delay(50);
+
+        Assert.Equal(2, controller.ConnectCount);
+        Assert.Equal(RemoteViewerState.Disconnected, controller.State);
+    }
+
+    [Fact]
+    public async Task FailedReconnectAttemptsUseBoundedIncrementingDelay()
+    {
+        var delays = new List<TimeSpan>();
+        var controller = new FakeRemoteViewerController();
+        controller.ConnectResults.Enqueue(true);
+        controller.ConnectResults.Enqueue(false);
+        controller.ConnectResults.Enqueue(false);
+        controller.ConnectResults.Enqueue(true);
+        var viewModel = ConnectedViewModel(
+            controller,
+            (delay, _) =>
+            {
+                delays.Add(delay);
+                return Task.CompletedTask;
+            });
+        await viewModel.ConnectAsync();
+
+        controller.Fail("连接已断开");
+        await controller.WaitForConnectCountAsync(4);
+
+        Assert.Equal(
+            [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3)],
+            delays);
+    }
+
+    private static RemoteViewerViewModel ConnectedViewModel(
+        FakeRemoteViewerController controller,
+        Func<TimeSpan, CancellationToken, Task> retryDelay) =>
+        new(controller, null, retryDelay)
+        {
+            Host = "192.168.43.20",
+            Port = "51900",
+            PairCode = "123456",
+        };
+
     private sealed class FakeRemoteViewerController : IRemoteViewerController
     {
         public event EventHandler? StateChanged;
@@ -102,15 +205,37 @@ public sealed class RemoteViewerViewModelTests
 
         public RemoteConnectionSettings? LastSettings { get; private set; }
 
+        public Queue<bool> ConnectResults { get; } = new();
+
+        public async Task WaitForConnectCountAsync(int expected)
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+            while (ConnectCount < expected && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(10);
+            }
+
+            Assert.Equal(expected, ConnectCount);
+        }
+
+        public void Fail(string message)
+        {
+            State = RemoteViewerState.Failed;
+            StatusText = message;
+            StateChanged?.Invoke(this, EventArgs.Empty);
+        }
+
         public Task<bool> ConnectAsync(
             RemoteConnectionSettings settings,
             CancellationToken cancellationToken)
         {
             ConnectCount++;
             LastSettings = settings;
-            State = RemoteViewerState.Streaming;
+            var connected = ConnectResults.Count == 0 || ConnectResults.Dequeue();
+            State = connected ? RemoteViewerState.Streaming : RemoteViewerState.Failed;
+            StatusText = connected ? string.Empty : "连接失败";
             StateChanged?.Invoke(this, EventArgs.Empty);
-            return Task.FromResult(true);
+            return Task.FromResult(connected);
         }
 
         public ValueTask<DecodedFrame> ReadFrameAsync(CancellationToken cancellationToken) =>

@@ -6,6 +6,7 @@
     <string name="port_hint">端口，默认 51900</string>
     <string name="code_hint">电脑端 6 位配对码</string>
     <string name="connect">开始观看</string>
+    <string name="cancel_reconnect">取消自动重连</string>
     <string name="disconnect">断开</string>
     <string name="port_value">%1$d</string>
     <string name="player_status">%1$d × %2$d · 仅观看</string>

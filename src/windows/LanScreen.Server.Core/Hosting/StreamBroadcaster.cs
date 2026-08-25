@@ -11,6 +11,7 @@ public sealed class StreamBroadcaster
 {
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan HeartbeatTimeout = TimeSpan.FromSeconds(15);
+    private const int PendingVideoFrameCapacity = 2;
 
     private readonly IVideoEncoder _encoder;
     private readonly TimeProvider _timeProvider;
@@ -74,41 +75,51 @@ public sealed class StreamBroadcaster
                     codec = "video/avc",
                 }, sendGate, cancellationToken).ConfigureAwait(false);
 
+                var pendingFrames = new RecoverableAccessUnitQueue(PendingVideoFrameCapacity);
+                var producer = FillPendingFramesAsync(pendingFrames, cancellationToken);
                 var started = false;
                 long frameNumber = 0;
-                await foreach (var accessUnit in _encoder.EncodeAsync(Settings, cancellationToken).ConfigureAwait(false))
+                try
                 {
-                    if (!started)
+                    await foreach (var accessUnit in pendingFrames.ReadAllAsync(cancellationToken).ConfigureAwait(false))
                     {
-                        if (!accessUnit.IsKeyFrame || !accessUnit.ContainsCodecConfig)
+                        if (!started)
                         {
-                            continue;
+                            if (!accessUnit.IsKeyFrame || !accessUnit.ContainsCodecConfig)
+                            {
+                                continue;
+                            }
+
+                            started = true;
                         }
 
-                        started = true;
-                    }
+                        var flags = VideoPacketFlags.None;
+                        if (accessUnit.IsKeyFrame)
+                        {
+                            flags |= VideoPacketFlags.KeyFrame;
+                        }
 
-                    var flags = VideoPacketFlags.None;
-                    if (accessUnit.IsKeyFrame)
-                    {
-                        flags |= VideoPacketFlags.KeyFrame;
-                    }
+                        if (accessUnit.ContainsCodecConfig)
+                        {
+                            flags |= VideoPacketFlags.CodecConfig;
+                        }
 
-                    if (accessUnit.ContainsCodecConfig)
-                    {
-                        flags |= VideoPacketFlags.CodecConfig;
+                        var packet = new VideoPacket(
+                            VideoPacketCodec.CurrentVersion,
+                            flags,
+                            checked((ushort)Settings.Width),
+                            checked((ushort)Settings.Height),
+                            frameNumber * 1_000_000L / Settings.FramesPerSecond,
+                            accessUnit.Data);
+                        frameNumber++;
+                        await SendBinaryAsync(socket, VideoPacketCodec.Encode(packet), sendGate, cancellationToken)
+                            .ConfigureAwait(false);
                     }
-
-                    var packet = new VideoPacket(
-                        VideoPacketCodec.CurrentVersion,
-                        flags,
-                        checked((ushort)Settings.Width),
-                        checked((ushort)Settings.Height),
-                        frameNumber * 1_000_000L / Settings.FramesPerSecond,
-                        accessUnit.Data);
-                    frameNumber++;
-                    await SendBinaryAsync(socket, VideoPacketCodec.Encode(packet), sendGate, cancellationToken)
-                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    sessionCancellation.Cancel();
+                    await producer.ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -131,6 +142,29 @@ public sealed class StreamBroadcaster
                         CancellationToken.None).ConfigureAwait(false);
                 }
             }
+        }
+    }
+
+    private async Task FillPendingFramesAsync(
+        RecoverableAccessUnitQueue pendingFrames,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await foreach (var accessUnit in _encoder.EncodeAsync(Settings, cancellationToken).ConfigureAwait(false))
+            {
+                pendingFrames.TryWrite(accessUnit);
+            }
+
+            pendingFrames.Complete();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            pendingFrames.Complete();
+        }
+        catch (Exception exception)
+        {
+            pendingFrames.Complete(exception);
         }
     }
 

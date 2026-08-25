@@ -8,5 +8,5 @@ public sealed record StreamSettings(
     int KeyFrameIntervalFrames,
     bool UseHardwareEncoding)
 {
-    public static StreamSettings Default { get; } = new(1920, 1080, 15, 6_000_000, 30, true);
+    public static StreamSettings Default { get; } = new(1920, 1080, 15, 6_000_000, 30, false);
 }

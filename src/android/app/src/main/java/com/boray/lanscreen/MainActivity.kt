@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowInsets
@@ -37,12 +39,16 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private val pairingClient = PairingClient()
     private val screenWebSocket = ScreenWebSocket()
+    private val reconnectPolicy = AutoReconnectPolicy()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var pairingCall: Call? = null
+    private var reconnectRunnable: Runnable? = null
     @Volatile private var decoder: H264Decoder? = null
     @Volatile private var pendingSyncPacket: VideoPacket? = null
     private var streamMetadata: StreamMetadata? = null
     private var surfaceReady = false
     private var streamActive = false
+    private var connectionGeneration = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,9 +57,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         restoreAddress()
 
         videoSurface.holder.addCallback(this)
-        connectButton.setOnClickListener { connect() }
+        connectButton.setOnClickListener {
+            if (reconnectPolicy.isRetrying) {
+                disconnectManually("已停止自动重连")
+            } else {
+                connect()
+            }
+        }
         findViewById<Button>(R.id.disconnectButton).setOnClickListener {
-            disconnect("已断开")
+            disconnectManually("已断开")
         }
         playerView.setOnClickListener {
             controls.visibility = if (controls.visibility == View.VISIBLE) View.GONE else View.VISIBLE
@@ -64,17 +76,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onStop() {
         super.onStop()
         if (!isChangingConfigurations &&
-            (streamActive || pairingCall != null)
+            (streamActive || pairingCall != null || reconnectRunnable != null)
         ) {
-            disconnect("应用进入后台，投屏已断开")
+            disconnectManually("应用进入后台，投屏已断开")
         }
     }
 
     override fun onDestroy() {
-        pairingCall?.cancel()
-        screenWebSocket.disconnect()
-        decoder?.stop()
-        decoder = null
+        reconnectPolicy.stop()
+        cancelPendingReconnect()
+        connectionGeneration++
+        stopTransport()
         super.onDestroy()
     }
 
@@ -125,41 +137,55 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             return
         }
 
-        pairingCall?.cancel()
-        screenWebSocket.disconnect()
-        connectButton.isEnabled = false
-        statusText.text = "正在连接电脑…"
         val settings = PairingSettings(host, portText.toInt(), code)
+        reconnectPolicy.stop()
+        reconnectPolicy.start(settings)
+        cancelPendingReconnect()
+        connectionGeneration++
+        stopTransport()
+        beginConnect(settings)
+    }
+
+    private fun beginConnect(settings: PairingSettings) {
+        val generation = ++connectionGeneration
+        if (reconnectPolicy.isRetrying) {
+            showReconnectCancelButton()
+        } else {
+            showNormalConnectButton(enabled = false)
+        }
+        statusText.text = "正在连接电脑…"
         pairingCall = pairingClient.pair(settings) { result ->
             runOnUiThread {
+                if (generation != connectionGeneration) return@runOnUiThread
                 pairingCall = null
                 when (result) {
                     is PairResult.Failure -> {
-                        connectButton.isEnabled = true
-                        statusText.text = result.message
+                        scheduleReconnect(result.message, reconnectPolicy.nextDelayAfterFailedAttempt())
                     }
                     is PairResult.Success -> {
                         saveAddress(settings)
                         statusText.text = "配对成功，正在建立视频连接…"
-                        openStream(settings, result.token)
+                        openStream(settings, result.token, generation)
                     }
                 }
             }
         }
     }
 
-    private fun openStream(settings: PairingSettings, token: String) {
+    private fun openStream(settings: PairingSettings, token: String, generation: Int) {
         streamActive = true
         screenWebSocket.connect(settings.host, settings.port, token, object : ScreenStreamListener {
             override fun onConnected(metadata: StreamMetadata) {
                 runOnUiThread {
+                    if (generation != connectionGeneration) return@runOnUiThread
+                    reconnectPolicy.markConnected()
+                    showNormalConnectButton(enabled = true)
                     streamMetadata = metadata
                     videoSurface.setVideoSize(metadata.width, metadata.height)
                     playerStatus.text = getString(R.string.player_status, metadata.width, metadata.height)
                     connectionView.visibility = View.GONE
                     playerView.visibility = View.VISIBLE
                     controls.visibility = View.VISIBLE
-                    connectButton.isEnabled = true
                     codeInput.text.clear()
                     startDecoderIfReady()
                     applySystemBars()
@@ -167,6 +193,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
 
             override fun onPacket(packet: VideoPacket) {
+                if (generation != connectionGeneration) return
                 val currentDecoder = decoder
                 if (currentDecoder != null) {
                     currentDecoder.queue(packet)
@@ -176,15 +203,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
 
             override fun onDisconnected(message: String) {
-                runOnUiThread { disconnect(message) }
+                runOnUiThread {
+                    if (generation == connectionGeneration) {
+                        handleUnexpectedDisconnect(message)
+                    }
+                }
             }
         })
     }
 
     private fun startDecoderIfReady() {
         if (!surfaceReady || streamMetadata == null || decoder != null) return
+        val generation = connectionGeneration
         val newDecoder = H264Decoder { message ->
-            runOnUiThread { disconnect(message) }
+            runOnUiThread {
+                if (generation == connectionGeneration) {
+                    handleUnexpectedDisconnect(message)
+                }
+            }
         }
         newDecoder.start(videoSurface.holder.surface)
         decoder = newDecoder
@@ -192,7 +228,55 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         pendingSyncPacket = null
     }
 
-    private fun disconnect(message: String) {
+    private fun handleUnexpectedDisconnect(message: String) {
+        val delay = reconnectPolicy.nextDelayAfterUnexpectedDisconnect()
+        connectionGeneration++
+        stopTransport()
+        scheduleReconnect(message, delay)
+    }
+
+    private fun scheduleReconnect(message: String, delayMs: Long?) {
+        cancelPendingReconnect()
+        if (delayMs == null) {
+            showNormalConnectButton(enabled = true)
+            showConnection(message)
+            return
+        }
+
+        val settings = reconnectPolicy.settings ?: return
+        showReconnectCancelButton()
+        showConnection("$message，${delayMs / 1_000} 秒后自动重连…")
+        reconnectRunnable = Runnable {
+            reconnectRunnable = null
+            beginConnect(settings)
+        }.also { mainHandler.postDelayed(it, delayMs) }
+    }
+
+    private fun disconnectManually(message: String) {
+        reconnectPolicy.stop()
+        cancelPendingReconnect()
+        connectionGeneration++
+        stopTransport()
+        showNormalConnectButton(enabled = true)
+        showConnection(message)
+    }
+
+    private fun showReconnectCancelButton() {
+        connectButton.isEnabled = true
+        connectButton.setText(R.string.cancel_reconnect)
+    }
+
+    private fun showNormalConnectButton(enabled: Boolean) {
+        connectButton.isEnabled = enabled
+        connectButton.setText(R.string.connect)
+    }
+
+    private fun cancelPendingReconnect() {
+        reconnectRunnable?.let(mainHandler::removeCallbacks)
+        reconnectRunnable = null
+    }
+
+    private fun stopTransport() {
         pairingCall?.cancel()
         pairingCall = null
         streamActive = false
@@ -201,8 +285,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         decoder = null
         pendingSyncPacket = null
         streamMetadata = null
-        connectButton.isEnabled = true
-        showConnection(message)
     }
 
     private fun showConnection(message: String) {

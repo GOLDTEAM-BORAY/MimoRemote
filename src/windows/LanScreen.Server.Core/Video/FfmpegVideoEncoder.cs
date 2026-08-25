@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
+using LanScreen.Server.Core.Processes;
 
 namespace LanScreen.Server.Core.Video;
 
@@ -30,13 +31,26 @@ public sealed class FfmpegVideoEncoder : IVideoEncoder
             SingleWriter = true,
         });
 
-        var producer = ProduceAsync(channel.Writer, settings, cancellationToken);
-        await foreach (var accessUnit in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+        using var producerCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var producer = ProduceAsync(channel.Writer, settings, producerCancellation.Token);
+        try
         {
-            yield return accessUnit;
+            await foreach (var accessUnit in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                yield return accessUnit;
+            }
         }
-
-        await producer.ConfigureAwait(false);
+        finally
+        {
+            producerCancellation.Cancel();
+            try
+            {
+                await producer.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (producerCancellation.IsCancellationRequested)
+            {
+            }
+        }
     }
 
     private async Task ProduceAsync(
@@ -47,15 +61,22 @@ public sealed class FfmpegVideoEncoder : IVideoEncoder
         Exception? error = null;
         try
         {
-            try
+            if (!settings.UseHardwareEncoding)
             {
-                await RunProcessAsync(writer, settings with { UseHardwareEncoding = true }, cancellationToken)
+                await RunProcessAsync(writer, settings, cancellationToken)
                     .ConfigureAwait(false);
             }
-            catch (FfmpegProcessException exception) when (!exception.ProducedVideo)
+            else
             {
-                await RunProcessAsync(writer, settings with { UseHardwareEncoding = false }, cancellationToken)
-                    .ConfigureAwait(false);
+                try
+                {
+                    await RunProcessAsync(writer, settings, cancellationToken).ConfigureAwait(false);
+                }
+                catch (FfmpegProcessException exception) when (!exception.ProducedVideo)
+                {
+                    await RunProcessAsync(writer, settings with { UseHardwareEncoding = false }, cancellationToken)
+                        .ConfigureAwait(false);
+                }
             }
         }
         catch (Exception exception)
@@ -74,11 +95,7 @@ public sealed class FfmpegVideoEncoder : IVideoEncoder
         StreamSettings settings,
         CancellationToken cancellationToken)
     {
-        using var process = CreateProcess(settings);
-        if (!process.Start())
-        {
-            throw new InvalidOperationException("FFmpeg process could not be started.");
-        }
+        using var process = LowPriorityProcess.Start(CreateProcessStartInfo(settings));
 
         var diagnostics = new Queue<string>(40);
         var stderrTask = DrainStandardErrorAsync(process, diagnostics, cancellationToken);
@@ -125,7 +142,7 @@ public sealed class FfmpegVideoEncoder : IVideoEncoder
         }
     }
 
-    private Process CreateProcess(StreamSettings settings)
+    private ProcessStartInfo CreateProcessStartInfo(StreamSettings settings)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -141,7 +158,7 @@ public sealed class FfmpegVideoEncoder : IVideoEncoder
             startInfo.ArgumentList.Add(argument);
         }
 
-        return new Process { StartInfo = startInfo };
+        return startInfo;
     }
 
     private static async Task DrainStandardErrorAsync(

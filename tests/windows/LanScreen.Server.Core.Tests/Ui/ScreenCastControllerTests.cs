@@ -44,6 +44,23 @@ public sealed class ScreenCastControllerTests
     }
 
     [Fact]
+    public async Task StopFailureStillDisposesOwnedHost()
+    {
+        var host = new RecordingHost(throwOnStop: true);
+        var controller = new ScreenCastController(
+            new FixedAddressProvider([IPAddress.Parse("192.168.43.20")]),
+            new FixedHostFactory(host),
+            "123456");
+        await controller.StartAsync(CancellationToken.None);
+
+        await controller.StopAsync(CancellationToken.None);
+
+        Assert.Equal(1, host.StopCount);
+        Assert.Equal(1, host.DisposeCount);
+        Assert.False(controller.IsRunning);
+    }
+
+    [Fact]
     public async Task ViewerConnectionUpdatesVisibleStatus()
     {
         var host = new RecordingHost();
@@ -88,7 +105,7 @@ public sealed class ScreenCastControllerTests
         }
     }
 
-    private sealed class RecordingHost : IScreenCastHost
+    private sealed class RecordingHost(bool throwOnStop = false) : IScreenCastHost
     {
         public event Action<bool>? ViewerConnectionChanged;
 
@@ -99,6 +116,8 @@ public sealed class ScreenCastControllerTests
         public int StartCount { get; private set; }
 
         public int StopCount { get; private set; }
+
+        public int DisposeCount { get; private set; }
 
         public IPAddress? LastAddress { get; private set; }
 
@@ -116,10 +135,19 @@ public sealed class ScreenCastControllerTests
         public Task StopAsync(CancellationToken cancellationToken = default)
         {
             StopCount++;
+            if (throwOnStop)
+            {
+                throw new IOException("stop failed");
+            }
+
             return Task.CompletedTask;
         }
 
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeAsync()
+        {
+            DisposeCount++;
+            return ValueTask.CompletedTask;
+        }
 
         public void SetViewerConnected(bool isConnected)
         {

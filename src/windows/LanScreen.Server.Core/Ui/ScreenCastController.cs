@@ -108,8 +108,14 @@ public sealed class ScreenCastController : IAsyncDisposable
             if (host is not null)
             {
                 host.ViewerConnectionChanged -= Host_ViewerConnectionChanged;
-                await host.StopAsync(cancellationToken).ConfigureAwait(false);
-                await host.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await host.StopAsync(cancellationToken).ConfigureAwait(false);
+                }
+                finally
+                {
+                    await host.DisposeAsync().ConfigureAwait(false);
+                }
             }
 
             StatusText = "已停止";

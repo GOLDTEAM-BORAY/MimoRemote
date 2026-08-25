@@ -5,10 +5,12 @@ namespace LanScreen.Server.Core.Tests.Video;
 public sealed class FfmpegCommandBuilderTests
 {
     [Fact]
-    public void DefaultCommandUsesPrimaryDesktopAndMediaFoundationH264()
+    public void DefaultCommandAvoidsHardwareEncoderContention()
     {
         var args = FfmpegCommandBuilder.Build(StreamSettings.Default, "pipe:1");
 
+        Assert.False(StreamSettings.Default.UseHardwareEncoding);
+        Assert.DoesNotContain("-hw_encoding", args);
         Assert.Equal("gdigrab", ValueAfter(args, "-f"));
         Assert.Contains("desktop", args);
         Assert.Equal("h264_mf", ValueAfter(args, "-c:v"));

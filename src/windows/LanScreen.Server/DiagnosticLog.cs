@@ -18,7 +18,11 @@ public static class DiagnosticLog
                 "logs");
             Directory.CreateDirectory(logDirectory);
             var logPath = Path.Combine(logDirectory, "LanScreen.log");
-            var entry = $"[{DateTimeOffset.Now:O}] {exception}{Environment.NewLine}";
+            var entry = string.Join(
+                Environment.NewLine,
+                $"[{DateTimeOffset.Now:O}] {exception.GetType().FullName}: {exception.Message}",
+                exception.StackTrace ?? string.Empty,
+                string.Empty);
             lock (Gate)
             {
                 File.AppendAllText(logPath, entry, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));

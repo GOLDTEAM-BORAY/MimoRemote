@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using LanScreen.Server.Core.Processes;
 
 namespace LanScreen.Server.Core.Viewer;
 
@@ -26,19 +27,15 @@ public sealed class SystemFfmpegDecoderProcessFactory : IFfmpegDecoderProcessFac
             startInfo.ArgumentList.Add(argument);
         }
 
-        var process = new Process { StartInfo = startInfo };
+        Process? process = null;
         try
         {
-            if (!process.Start())
-            {
-                throw new InvalidOperationException("FFmpeg decoder process could not be started.");
-            }
-
+            process = LowPriorityProcess.Start(startInfo);
             return new SystemFfmpegDecoderProcess(process);
         }
         catch
         {
-            process.Dispose();
+            process?.Dispose();
             throw;
         }
     }
