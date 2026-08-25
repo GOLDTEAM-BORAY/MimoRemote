@@ -1,0 +1,10 @@
+.worktrees/
+.tools/
+artifacts/
+**/bin/
+**/obj/
+**/.gradle/
+**/build/
+local.properties
+*.user
+*.suo
