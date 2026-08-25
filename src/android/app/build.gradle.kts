@@ -22,6 +22,10 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+
+    sourceSets {
+        getByName("main").assets.directories.add(rootProject.file("../../third-party").absolutePath)
+    }
 }
 
 dependencies {

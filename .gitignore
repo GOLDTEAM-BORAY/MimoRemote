@@ -1,6 +1,7 @@
 .worktrees/
 .tools/
-artifacts/
+artifacts/*
+!artifacts/checksums.sha256
 **/bin/
 **/obj/
 **/.gradle/

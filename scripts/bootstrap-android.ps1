@@ -1,5 +1,7 @@
 [CmdletBinding()]
-param()
+param(
+    [string]$LocalPropertiesSdkRoot
+)
 
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -115,7 +117,10 @@ if ($LASTEXITCODE -ne 0) { throw 'Android SDK license acceptance failed.' }
 & $sdkManager --sdk_root=$sdkRoot 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0'
 if ($LASTEXITCODE -ne 0) { throw 'Android SDK package installation failed.' }
 
-$escapedSdkPath = $sdkRoot.Replace('\', '/').Replace(':', '\:')
+if ([string]::IsNullOrWhiteSpace($LocalPropertiesSdkRoot)) {
+    $LocalPropertiesSdkRoot = $sdkRoot
+}
+$escapedSdkPath = $LocalPropertiesSdkRoot.Replace('\', '/').Replace(':', '\:')
 $localProperties = Join-Path $androidProject 'local.properties'
 [IO.File]::WriteAllText($localProperties, "sdk.dir=$escapedSdkPath`n", [Text.UTF8Encoding]::new($false))
 

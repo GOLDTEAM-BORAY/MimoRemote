@@ -1,0 +1,27 @@
+Android third-party notices
+===========================
+
+This application includes the following open-source components:
+
+1. Kotlin Standard Library 2.2.10
+   Project: https://github.com/JetBrains/kotlin
+   Copyright 2010-2025 JetBrains s.r.o. and Kotlin Programming Language contributors.
+   License: Apache License 2.0 (see Apache-2.0.txt).
+
+2. OkHttp 4.12.0
+   Project: https://github.com/square/okhttp
+   Copyright 2019 Square, Inc.
+   License: Apache License 2.0 (see Apache-2.0.txt).
+
+3. Okio 3.6.0
+   Project: https://github.com/square/okio
+   Copyright 2013 Square, Inc.
+   License: Apache License 2.0 (see Apache-2.0.txt).
+
+OkHttp embeds data compiled from the Public Suffix List. Its NOTICE file is
+preserved in the APK at okhttp3/internal/publicsuffix/NOTICE. The list is
+available from https://publicsuffix.org/list/public_suffix_list.dat and is
+licensed under Mozilla Public License 2.0: https://mozilla.org/MPL/2.0/.
+
+The Windows package also includes an LGPL FFmpeg shared build. See
+FFmpeg-LICENSE.txt and FFmpeg-SOURCE.txt in this directory.
