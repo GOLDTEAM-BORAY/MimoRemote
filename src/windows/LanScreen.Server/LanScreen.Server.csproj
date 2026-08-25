@@ -16,6 +16,9 @@
   <ItemGroup>
     <ProjectReference Include="../LanScreen.Server.Core/LanScreen.Server.Core.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+  </ItemGroup>
   <ItemGroup Condition="Exists('$(MSBuildProjectDirectory)/../../../.tools/ffmpeg/ffmpeg.exe')">
     <Content Include="$(MSBuildProjectDirectory)/../../../.tools/ffmpeg/ffmpeg.exe;$(MSBuildProjectDirectory)/../../../.tools/ffmpeg/*.dll">
       <Link>ffmpeg/%(Filename)%(Extension)</Link>
