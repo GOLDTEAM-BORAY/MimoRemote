@@ -22,6 +22,7 @@ object VideoPacketCodec {
 
         val width = buffer.short.toInt() and 0xffff
         val height = buffer.short.toInt() and 0xffff
+        require(width > 0 && height > 0) { "视频分辨率必须大于零" }
         val presentationTimeUs = buffer.long
         val payloadLength = buffer.int.toLong() and 0xffff_ffffL
         require(payloadLength <= Int.MAX_VALUE) { "视频负载过大" }

@@ -115,8 +115,9 @@ if ($LASTEXITCODE -ne 0) { throw 'Android SDK license acceptance failed.' }
 & $sdkManager --sdk_root=$sdkRoot 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0'
 if ($LASTEXITCODE -ne 0) { throw 'Android SDK package installation failed.' }
 
-$escapedSdkPath = $sdkRoot.Replace('\', '\\').Replace(':', '\:')
-Set-Content -LiteralPath (Join-Path $androidProject 'local.properties') -Value "sdk.dir=$escapedSdkPath" -Encoding ASCII
+$escapedSdkPath = $sdkRoot.Replace('\', '/').Replace(':', '\:')
+$localProperties = Join-Path $androidProject 'local.properties'
+[IO.File]::WriteAllText($localProperties, "sdk.dir=$escapedSdkPath`n", [Text.UTF8Encoding]::new($false))
 
 & (Join-Path $jdkRoot 'bin\java.exe') -version
 & (Join-Path $sdkRoot 'platform-tools\adb.exe') version

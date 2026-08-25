@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">局域网投屏</string>
+    <string name="connection_help">手机和电脑连接同一热点后，输入电脑端显示的信息。</string>
+    <string name="host_hint">电脑 IPv4，例如 192.168.43.20</string>
+    <string name="port_hint">端口，默认 51900</string>
+    <string name="code_hint">电脑端 6 位配对码</string>
+    <string name="connect">开始观看</string>
+    <string name="disconnect">断开</string>
+    <string name="port_value">%1$d</string>
+    <string name="player_status">%1$d × %2$d · 仅观看</string>
+    <string name="security_note">仅限受信任的 WPA2/WPA3 热点。本应用不使用云中转，局域网视频流未额外加密。</string>
+</resources>

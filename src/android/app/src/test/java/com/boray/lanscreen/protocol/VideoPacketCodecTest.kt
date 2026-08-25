@@ -26,6 +26,16 @@ class VideoPacketCodecTest {
         assertThrows(IllegalArgumentException::class.java) { VideoPacketCodec.decode(truncated) }
     }
 
+    @Test
+    fun `decode rejects zero video dimensions`() {
+        val invalid = sharedPacketVector().also {
+            it[8] = 0
+            it[9] = 0
+        }
+
+        assertThrows(IllegalArgumentException::class.java) { VideoPacketCodec.decode(invalid) }
+    }
+
     private fun sharedPacketVector(): ByteArray = byteArrayOf(
         0x4C, 0x53, 0x43, 0x31,
         0x01, 0x03,
