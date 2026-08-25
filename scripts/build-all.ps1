@@ -121,7 +121,7 @@ try {
         Pop-Location
     }
 
-    $serverExecutable = Join-Path $windowsArtifacts 'LanScreen.Server.exe'
+    $serverExecutable = Join-Path $windowsArtifacts 'BorayMstsc.exe'
     $publishedFfmpeg = Join-Path $windowsArtifacts 'ffmpeg\ffmpeg.exe'
     $debugApk = Join-Path $buildRoot 'src\android\app\build\outputs\apk\debug\app-debug.apk'
     $releaseApk = Join-Path $buildRoot 'src\android\app\build\outputs\apk\release\app-release-unsigned.apk'
@@ -136,10 +136,10 @@ try {
         throw 'Published FFmpeg does not expose h264_mf.'
     }
 
-    Copy-Item -LiteralPath $debugApk -Destination (Join-Path $androidArtifacts 'LanScreen-debug.apk')
-    Copy-Item -LiteralPath $releaseApk -Destination (Join-Path $androidArtifacts 'LanScreen-release-unsigned.apk')
+    Copy-Item -LiteralPath $debugApk -Destination (Join-Path $androidArtifacts 'BorayMstsc-debug.apk')
+    Copy-Item -LiteralPath $releaseApk -Destination (Join-Path $androidArtifacts 'BorayMstsc-release-unsigned.apk')
 
-    $windowsArchive = Join-Path $artifactRoot 'LanScreen-Windows-x64.zip'
+    $windowsArchive = Join-Path $artifactRoot 'BorayMstsc-Windows-x64.zip'
     Compress-Archive -Path (Join-Path $windowsArtifacts '*') -DestinationPath $windowsArchive -CompressionLevel Optimal
 
     $checksumPath = Join-Path $artifactRoot 'checksums.sha256'
@@ -157,7 +157,7 @@ try {
     Write-Output ''
     Write-Output 'Build complete.'
     Write-Output "Windows: $serverExecutable"
-    Write-Output "Android: $(Join-Path $androidArtifacts 'LanScreen-debug.apk')"
+    Write-Output "Android: $(Join-Path $androidArtifacts 'BorayMstsc-debug.apk')"
     Write-Output "Checksums: $checksumPath"
 }
 finally {

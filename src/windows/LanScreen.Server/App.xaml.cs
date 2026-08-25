@@ -20,7 +20,7 @@ public partial class App : System.Windows.Application
             DiagnosticLog.Write(args.Exception);
             System.Windows.MessageBox.Show(
                 $"程序发生错误：{args.Exception.Message}",
-                "局域网投屏",
+                "BorayMstsc",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
             args.Handled = true;

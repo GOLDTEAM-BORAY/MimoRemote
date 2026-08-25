@@ -40,25 +40,25 @@ FFmpeg 使用 LGPL shared 构建；许可证和来源随 Windows 交付包保存
 
 ```text
 artifacts/
-├─ LanScreen-Windows-x64.zip
+├─ BorayMstsc-Windows-x64.zip
 ├─ android/
-│  ├─ LanScreen-debug.apk
-│  └─ LanScreen-release-unsigned.apk
+│  ├─ BorayMstsc-debug.apk
+│  └─ BorayMstsc-release-unsigned.apk
 ├─ windows/
-│  ├─ LanScreen.Server.exe
+│  ├─ BorayMstsc.exe
 │  ├─ ffmpeg/
 │  └─ third-party/
 └─ checksums.sha256
 ```
 
-`LanScreen-debug.apk` 使用 Android 自动生成的 Debug 证书签名，可以直接安装测试。`LanScreen-release-unsigned.apk` 未签名，正式分发前必须使用自己的安全密钥签名；不要把签名私钥或密码提交到仓库。
+`BorayMstsc-debug.apk` 使用 Android 自动生成的 Debug 证书签名，可以直接安装测试。`BorayMstsc-release-unsigned.apk` 未签名，正式分发前必须使用自己的安全密钥签名；不要把签名私钥或密码提交到仓库。
 
 ## 校验交付文件
 
 ```powershell
 Get-Content .\artifacts\checksums.sha256
-Get-FileHash .\artifacts\android\LanScreen-debug.apk -Algorithm SHA256
-Get-FileHash .\artifacts\LanScreen-Windows-x64.zip -Algorithm SHA256
+Get-FileHash .\artifacts\android\BorayMstsc-debug.apk -Algorithm SHA256
+Get-FileHash .\artifacts\BorayMstsc-Windows-x64.zip -Algorithm SHA256
 ```
 
 输出应与 `checksums.sha256` 中对应条目一致。

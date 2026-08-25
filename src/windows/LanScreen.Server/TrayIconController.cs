@@ -18,7 +18,7 @@ public sealed class TrayIconController : IDisposable
 
         _notifyIcon = new Forms.NotifyIcon
         {
-            Text = "局域网投屏",
+            Text = "BorayMstsc",
             Icon = SystemIcons.Application,
             ContextMenuStrip = menu,
             Visible = true,

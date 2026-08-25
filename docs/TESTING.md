@@ -10,14 +10,14 @@
 | Windows 核心测试 | PASS | 31/31，通过配对、限流、局域网地址、H.264 解析、主机和状态测试 |
 | Android JVM 测试 | PASS | 8/8，通过连接参数、协议、连接状态和积压丢帧测试 |
 | Android Lint | PASS | 0 errors；固定版本依赖存在 4 条升级提示 |
-| Windows self-contained x64 publish | PASS | `LanScreen.Server.exe` 和随包 FFmpeg 已生成 |
+| Windows self-contained x64 publish | PASS | `BorayMstsc.exe` 和随包 FFmpeg 已生成 |
 | FFmpeg 能力检查 | PASS | 随包构建包含 `gdigrab` 与 `h264_mf` |
 | Android Debug/Release APK | PASS | Debug 已签名可安装；Release 已生成但未签名 |
 | APK 元数据 | PASS | 包名 `com.boray.lanscreen`、minSdk 26、targetSdk 36、启动 Activity 正确 |
 | Debug APK 签名 | PASS | `apksigner verify` 通过 APK Signature Scheme v2 |
 | SHA-256 清单 | PASS | `artifacts/checksums.sha256` 已生成 |
 
-Windows 桌面冒烟检查已确认交付目录中的程序可启动，主窗口标题为“局域网投屏”、进程响应正常，窗口关闭后程序保留在托盘，以及退出测试后没有残留的 `ffmpeg.exe` 子进程。由于本次环境的桌面自动化连接不可用，没有生成窗口截图或完成基于截图的视觉验收。
+Windows 桌面冒烟检查已确认交付目录中的程序可启动，主窗口标题为“BorayMstsc”、进程响应正常，窗口关闭后程序保留在托盘，以及退出测试后没有残留的 `ffmpeg.exe` 子进程。由于本次环境的桌面自动化连接不可用，没有生成窗口截图或完成基于截图的视觉验收。
 
 ## Android 实机状态
 
@@ -31,7 +31,7 @@ Windows 桌面冒烟检查已确认交付目录中的程序可启动，主窗口
 
 ```powershell
 .\.tools\android-sdk\platform-tools\adb.exe devices -l
-.\.tools\android-sdk\platform-tools\adb.exe install -r .\artifacts\android\LanScreen-debug.apk
+.\.tools\android-sdk\platform-tools\adb.exe install -r .\artifacts\android\BorayMstsc-debug.apk
 ```
 
 也可以把 APK 复制到手机后手动安装。Android 可能要求临时允许当前文件管理器“安装未知应用”。
@@ -55,7 +55,7 @@ Windows 桌面冒烟检查已确认交付目录中的程序可启动，主窗口
 | 托盘生命周期 | 关闭 Windows 主窗口后继续运行；托盘“退出”后服务和 FFmpeg 全部结束 | NOT RUN |
 | 30 分钟稳定性 | 连续观看 30 分钟，无中断、持续延时增长或明显内存泄漏 | NOT RUN |
 
-30 分钟测试期间建议每 5 分钟记录 Windows `LanScreen.Server.exe`/`ffmpeg.exe` 的 CPU 和工作集，以及 Android App 的内存。任何解码错误、持续花屏、延时单向增长或进程残留都应判定为失败并保留时间点和日志。
+30 分钟测试期间建议每 5 分钟记录 Windows `BorayMstsc.exe`/`ffmpeg.exe` 的 CPU 和工作集，以及 Android App 的内存。任何解码错误、持续花屏、延时单向增长或进程残留都应判定为失败并保留时间点和日志。
 
 ## 防火墙与日志检查
 

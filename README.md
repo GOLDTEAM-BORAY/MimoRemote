@@ -1,4 +1,4 @@
-# 局域网投屏
+# BorayMstsc
 
 把 Windows 笔记本主屏幕通过手机热点形成的局域网投到 Android 手机。手机端只观看，不支持鼠标、键盘或触控反向控制。
 
@@ -6,9 +6,9 @@
 
 ## 直接使用
 
-1. 将 [LanScreen-Windows-x64.zip](artifacts/LanScreen-Windows-x64.zip) 解压到独立文件夹。电脑先连接自己的手机热点，并在 Windows 当前 Wi-Fi 属性中把“网络配置文件类型”设为“专用网络”，然后运行 `LanScreen.Server.exe`。
+1. 将 [BorayMstsc-Windows-x64.zip](artifacts/BorayMstsc-Windows-x64.zip) 解压到独立文件夹。电脑先连接自己的手机热点，并在 Windows 当前 Wi-Fi 属性中把“网络配置文件类型”设为“专用网络”，然后运行 `BorayMstsc.exe`。
 2. 点击“开始投屏”。Windows 首次询问防火墙权限时，只允许“专用网络”，不要允许公共网络。
-3. 在 Android 手机安装 [LanScreen-debug.apk](artifacts/android/LanScreen-debug.apk)，输入电脑端显示的 IPv4、端口 `51900` 和六位配对码，然后点击“开始观看”。
+3. 在 Android 手机安装 [BorayMstsc-debug.apk](artifacts/android/BorayMstsc-debug.apk)，输入电脑端显示的 IPv4、端口 `51900` 和六位配对码，然后点击“开始观看”。
 
 关闭 Windows 主窗口只会隐藏到系统托盘；要真正退出，请使用托盘菜单中的“退出”。手机 App 进入后台会主动断开，返回后需要重新连接。
 
