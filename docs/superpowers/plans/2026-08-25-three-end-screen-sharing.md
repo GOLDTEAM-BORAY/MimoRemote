@@ -18,10 +18,15 @@
 - Both links remain view-only video with no audio, remote input, recording, file transfer, clipboard synchronization, public-network traversal, or cloud relay.
 - Each link defaults to 1920 x 1080, 15 FPS, and approximately 6 Mbps.
 - Do not modify adapters, routes, DNS, proxy, VPN, hotspot, Internet Connection Sharing, or Windows firewall configuration.
+- Register only the current Windows user for logon startup; never configure Windows auto-login or claim pre-login desktop capture.
+- Start minimized only in `--autostart` mode, keep the tray icon and Task Manager process visible, and do not evade monitoring or security tools.
+- Persist the six-digit pairing code with Windows DPAPI CurrentUser protection at `%LOCALAPPDATA%\BorayMstsc\pair-code.dat`; never log the plaintext.
+- Keep one BorayMstsc instance per interactive user session and restore the window with tray double-click or `Ctrl+Alt+B`.
 - Keep Android applicationId com.boray.lanscreen and keep protocol version 1 compatible with the existing Android APK.
 - Never log a full pairing code, bearer token, H.264 payload, decoded frame, or screenshot.
 - Use test-driven development: every production behavior begins with a failing automated test.
 - Preserve unrelated user changes and commit each completed task separately.
+- Push the reviewed source to a new branch in `https://github.com/GOLDTEAM-BORAY/MimoRemote.git`; do not force-push or overwrite remote `main`.
 
 ---
 
@@ -1007,18 +1012,204 @@ git commit -m "feat: add Windows upstream viewer interface"
 
 ---
 
-### Task 6: Network-Change Safety, Application Composition, and Exit Cleanup
+### Task 6: Persistent Pairing Code and Current-User Startup Primitives
+
+**Files:**
+- Create: src/windows/LanScreen.Server.Core/Startup/LaunchOptions.cs
+- Create: src/windows/LanScreen.Server.Core/Startup/ISecretProtector.cs
+- Create: src/windows/LanScreen.Server.Core/Startup/PersistentPairCodeProvider.cs
+- Create: src/windows/LanScreen.Server.Core/Startup/StartupCommandBuilder.cs
+- Create: src/windows/LanScreen.Server.Core/Startup/SingleInstanceLease.cs
+- Create: src/windows/LanScreen.Server/WindowsDpapiSecretProtector.cs
+- Create: src/windows/LanScreen.Server/CurrentUserStartupRegistration.cs
+- Modify: src/windows/LanScreen.Server/LanScreen.Server.csproj
+- Create: tests/windows/LanScreen.Server.Core.Tests/Startup/LaunchOptionsTests.cs
+- Create: tests/windows/LanScreen.Server.Core.Tests/Startup/PersistentPairCodeProviderTests.cs
+- Create: tests/windows/LanScreen.Server.Core.Tests/Startup/StartupCommandBuilderTests.cs
+- Create: tests/windows/LanScreen.Server.Core.Tests/Startup/SingleInstanceLeaseTests.cs
+
+**Interfaces:**
+- Consumes: PairCodeGenerator.Create and Windows DPAPI CurrentUser scope.
+- Produces:
+
+~~~csharp
+public sealed record LaunchOptions(bool StartMinimized)
+{
+    public static LaunchOptions Parse(IReadOnlyList<string> arguments);
+}
+
+public interface ISecretProtector
+{
+    byte[] Protect(byte[] plaintext);
+    byte[] Unprotect(byte[] protectedData);
+}
+
+public sealed record PairCodeLoadResult(
+    string PairCode,
+    bool Persisted,
+    bool Regenerated,
+    string? Warning);
+
+public sealed class PersistentPairCodeProvider
+{
+    public PersistentPairCodeProvider(
+        string filePath,
+        ISecretProtector protector,
+        Func<string> pairCodeFactory);
+    public PairCodeLoadResult GetOrCreate();
+}
+
+public static class StartupCommandBuilder
+{
+    public static string Build(string executablePath);
+}
+
+public sealed class SingleInstanceLease : IDisposable
+{
+    public static bool TryAcquire(string mutexName, out SingleInstanceLease? lease);
+    public void Dispose();
+}
+
+public sealed record StartupRegistrationResult(bool Registered, string? Warning);
+
+public sealed class WindowsDpapiSecretProtector : ISecretProtector
+{
+    public byte[] Protect(byte[] plaintext);
+    public byte[] Unprotect(byte[] protectedData);
+}
+
+public sealed class CurrentUserStartupRegistration
+{
+    public StartupRegistrationResult EnsureRegistered(string executablePath);
+}
+~~~
+
+- [ ] **Step 1: Write failing launch, persistence, and single-instance tests**
+
+~~~csharp
+[Theory]
+[InlineData(new string[0], false)]
+[InlineData(new[] { "--autostart" }, true)]
+[InlineData(new[] { "--AUTOSTART" }, true)]
+public void ParseRecognizesOnlyAutostart(string[] arguments, bool expected)
+{
+    Assert.Equal(expected, LaunchOptions.Parse(arguments).StartMinimized);
+}
+
+[Fact]
+public void GetOrCreateReusesProtectedValidPairCode()
+{
+    using var directory = new TemporaryDirectory();
+    var path = Path.Combine(directory.Path, "pair-code.dat");
+    var protector = new ReversibleTestProtector();
+    var first = new PersistentPairCodeProvider(path, protector, () => "123456").GetOrCreate();
+    var second = new PersistentPairCodeProvider(path, protector, () => "654321").GetOrCreate();
+
+    Assert.Equal("123456", first.PairCode);
+    Assert.Equal("123456", second.PairCode);
+    Assert.True(first.Regenerated);
+    Assert.False(second.Regenerated);
+    Assert.False(File.ReadAllBytes(path).SequenceEqual(Encoding.UTF8.GetBytes("123456")));
+}
+
+[Fact]
+public void GetOrCreateReplacesCorruptProtectedDataWithoutLoggingPlaintext()
+{
+    using var directory = new TemporaryDirectory();
+    var path = Path.Combine(directory.Path, "pair-code.dat");
+    File.WriteAllBytes(path, [1, 2, 3]);
+
+    var result = new PersistentPairCodeProvider(
+        path,
+        new ReversibleTestProtector { RejectUnprotect = true },
+        () => "246810").GetOrCreate();
+
+    Assert.Equal("246810", result.PairCode);
+    Assert.True(result.Regenerated);
+    Assert.DoesNotContain("246810", result.Warning ?? string.Empty);
+}
+
+[Fact]
+public void BuildQuotesExecutableAndAddsAutostartArgument()
+{
+    Assert.Equal(
+        "\"C:\\Program Files\\BorayMstsc\\BorayMstsc.exe\" --autostart",
+        StartupCommandBuilder.Build("C:\\Program Files\\BorayMstsc\\BorayMstsc.exe"));
+}
+
+[Fact]
+public async Task TryAcquireRejectsSecondLeaseWithSameName()
+{
+    var name = $"Local\\BorayMstsc-Test-{Guid.NewGuid():N}";
+    Assert.True(SingleInstanceLease.TryAcquire(name, out var first));
+    using (first)
+    {
+        var acquired = await Task.Run(() =>
+        {
+            var success = SingleInstanceLease.TryAcquire(name, out var second);
+            second?.Dispose();
+            return success;
+        });
+        Assert.False(acquired);
+    }
+}
+~~~
+
+TemporaryDirectory creates a unique directory below Path.GetTempPath and recursively removes only that exact directory from Dispose. ReversibleTestProtector prefixes and reverses bytes for deterministic tests, and RejectUnprotect affects only Unprotect; it is test-only and never used in production.
+
+- [ ] **Step 2: Run the startup tests and verify the red state**
+
+~~~powershell
+$localHost = (Resolve-Path .tools/dotnet8/dotnet.exe).Path
+dotnet test tests/windows/LanScreen.Server.Core.Tests/LanScreen.Server.Core.Tests.csproj --filter "FullyQualifiedName~Startup" -- "RunConfiguration.DotNetHostPath=$localHost"
+~~~
+
+Expected: FAIL because the startup types do not exist.
+
+- [ ] **Step 3: Implement validation and atomic protected storage**
+
+LaunchOptions uses case-insensitive exact argument comparison. PersistentPairCodeProvider accepts only six ASCII digits after unprotecting. On missing, corrupt, undecryptable, or invalid data it generates a new code, validates the factory output, protects UTF-8 bytes, writes a sibling `.tmp` file, and atomically moves it over the destination. On persistence failure it deletes only its own temporary file, returns the in-memory code with Persisted false and a fixed warning that contains no code or protected bytes, and never deletes unrelated files.
+
+SingleInstanceLease owns one named Mutex and releases/disposes it exactly once. Abandoned mutex acquisition succeeds. StartupCommandBuilder rejects blank paths, quotes the full path, escapes embedded quotes by rejecting paths containing `\"`, and appends exactly one `--autostart` argument.
+
+- [ ] **Step 4: Implement Windows DPAPI and current-user Run registration**
+
+Add package reference `System.Security.Cryptography.ProtectedData` version `8.0.0` to LanScreen.Server.csproj. WindowsDpapiSecretProtector calls ProtectedData.Protect/Unprotect with optional entropy null and DataProtectionScope.CurrentUser.
+
+CurrentUserStartupRegistration.EnsureRegistered opens only `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, writes value name `BorayMstsc` with StartupCommandBuilder.Build(Environment.ProcessPath!), and returns a fixed success/failure result. It must not access HKLM, request elevation, configure auto-login, or include the pair code in the registry value or diagnostics.
+
+- [ ] **Step 5: Build and run focused tests**
+
+~~~powershell
+dotnet test tests/windows/LanScreen.Server.Core.Tests/LanScreen.Server.Core.Tests.csproj --filter "FullyQualifiedName~Startup" -- "RunConfiguration.DotNetHostPath=$localHost"
+dotnet build src/windows/LanScreen.Server/LanScreen.Server.csproj --configuration Release --runtime win-x64
+~~~
+
+Expected: startup tests and WPF build pass with zero failures/errors.
+
+- [ ] **Step 6: Commit Task 6**
+
+~~~powershell
+git add src/windows/LanScreen.Server.Core/Startup src/windows/LanScreen.Server tests/windows/LanScreen.Server.Core.Tests/Startup
+git commit -m "feat: persist pairing and register user startup"
+~~~
+
+---
+
+### Task 7: Background Sharing, Network Safety, Application Composition, and Exit Cleanup
 
 **Files:**
 - Create: src/windows/LanScreen.Server.Core/Network/INetworkChangeMonitor.cs
 - Create: src/windows/LanScreen.Server.Core/Network/SystemNetworkChangeMonitor.cs
-- Create: src/windows/LanScreen.Server.Core/Network/NetworkChangeCoordinator.cs
+- Create: src/windows/LanScreen.Server.Core/Startup/BackgroundShareCoordinator.cs
 - Create: src/windows/LanScreen.Server.Core/Ui/ApplicationResourceLifetime.cs
 - Modify: src/windows/LanScreen.Server/App.xaml.cs
 - Modify: src/windows/LanScreen.Server/MainViewModel.cs
+- Modify: src/windows/LanScreen.Server/MainWindow.xaml.cs
 - Modify: src/windows/LanScreen.Server/DiagnosticLog.cs
 - Modify: src/windows/LanScreen.Server/TrayIconController.cs
-- Create: tests/windows/LanScreen.Server.Core.Tests/Network/NetworkChangeCoordinatorTests.cs
+- Create: src/windows/LanScreen.Server/WindowHotKeyController.cs
+- Create: tests/windows/LanScreen.Server.Core.Tests/Startup/BackgroundShareCoordinatorTests.cs
 - Create: tests/windows/LanScreen.Server.Core.Tests/Integration/DualRoleSessionTests.cs
 - Create: tests/windows/LanScreen.Server.Core.Tests/Ui/ApplicationResourceLifetimeTests.cs
 
@@ -1032,19 +1223,24 @@ public interface INetworkChangeMonitor : IDisposable
     event EventHandler? AddressChanged;
 }
 
-public sealed class NetworkSessionsStoppedEventArgs : EventArgs
+public sealed class BackgroundShareChangedEventArgs : EventArgs
 {
-    public NetworkSessionsStoppedEventArgs(IReadOnlyList<Exception> failures);
+    public BackgroundShareChangedEventArgs(bool restarted, IReadOnlyList<Exception> failures);
+    public bool Restarted { get; }
     public IReadOnlyList<Exception> Failures { get; }
 }
 
-public sealed class NetworkChangeCoordinator : IAsyncDisposable
+public sealed class BackgroundShareCoordinator : IAsyncDisposable
 {
-    public NetworkChangeCoordinator(
+    public BackgroundShareCoordinator(
         INetworkChangeMonitor monitor,
         Func<CancellationToken, Task> disconnectViewer,
-        Func<CancellationToken, Task> stopBroadcaster);
-    public event EventHandler<NetworkSessionsStoppedEventArgs>? SessionsStopped;
+        Func<CancellationToken, Task> stopBroadcaster,
+        Func<CancellationToken, Task> startBroadcaster);
+    public bool AutoShareEnabled { get; }
+    public event EventHandler<BackgroundShareChangedEventArgs>? NetworkHandled;
+    public Task EnableAndStartAsync(CancellationToken cancellationToken);
+    public Task StopAndDisableAsync(CancellationToken cancellationToken);
     public Task HandleAddressChangedAsync(CancellationToken cancellationToken);
     public ValueTask DisposeAsync();
 }
@@ -1052,10 +1248,17 @@ public sealed class NetworkChangeCoordinator : IAsyncDisposable
 public sealed class ApplicationResourceLifetime : IAsyncDisposable
 {
     public ApplicationResourceLifetime(
-        IAsyncDisposable networkChangeCoordinator,
+        IAsyncDisposable backgroundShareCoordinator,
         IAsyncDisposable remoteViewer,
         IAsyncDisposable screenCaster);
     public ValueTask DisposeAsync();
+}
+
+public sealed class WindowHotKeyController : IDisposable
+{
+    public WindowHotKeyController(MainWindow window, Action restoreWindow);
+    public bool TryRegister(out string? warning);
+    public void Dispose();
 }
 ~~~
 
@@ -1065,36 +1268,54 @@ RecordingAsyncDisposable stores a name and shared List<string>; its first Dispos
 
 ~~~csharp
 [Fact]
-public async Task HandleAddressChangedStopsBothRolesWhenOneStopFails()
+public async Task HandleAddressChangedRestartsBroadcasterAfterStoppingBothRoles()
 {
     var order = new List<string>();
     using var monitor = new FakeNetworkChangeMonitor();
-    await using var coordinator = new NetworkChangeCoordinator(
+    await using var coordinator = new BackgroundShareCoordinator(
         monitor,
-        _ =>
-        {
-            order.Add("viewer");
-            throw new IOException("viewer stop failed");
-        },
-        _ =>
-        {
-            order.Add("broadcaster");
-            return Task.CompletedTask;
-        });
-    NetworkSessionsStoppedEventArgs? result = null;
-    coordinator.SessionsStopped += (_, args) => result = args;
+        _ => { order.Add("viewer"); return Task.CompletedTask; },
+        _ => { order.Add("stop"); return Task.CompletedTask; },
+        _ => { order.Add("start"); return Task.CompletedTask; });
+    BackgroundShareChangedEventArgs? result = null;
+    coordinator.NetworkHandled += (_, args) => result = args;
+    await coordinator.EnableAndStartAsync(CancellationToken.None);
+    order.Clear();
 
     await coordinator.HandleAddressChangedAsync(CancellationToken.None);
 
-    Assert.Equal(["viewer", "broadcaster"], order);
-    Assert.Single(result!.Failures);
+    Assert.Equal(["viewer", "stop", "start"], order);
+    Assert.True(result!.Restarted);
+    Assert.Empty(result.Failures);
+}
+
+[Fact]
+public async Task ManualStopDisablesRestartOnLaterNetworkChange()
+{
+    var starts = 0;
+    using var monitor = new FakeNetworkChangeMonitor();
+    await using var coordinator = new BackgroundShareCoordinator(
+        monitor,
+        _ => Task.CompletedTask,
+        _ =>
+        {
+            return Task.CompletedTask;
+        },
+        _ => { starts++; return Task.CompletedTask; });
+    await coordinator.EnableAndStartAsync(CancellationToken.None);
+    await coordinator.StopAndDisableAsync(CancellationToken.None);
+
+    await coordinator.HandleAddressChangedAsync(CancellationToken.None);
+
+    Assert.Equal(1, starts);
+    Assert.False(coordinator.AutoShareEnabled);
 }
 
 [Fact]
 public async Task DisposeAsyncStopsMonitorViewerAndBroadcasterAndIsIdempotent()
 {
     var order = new List<string>();
-    var network = new RecordingAsyncDisposable("network", order);
+    var network = new RecordingAsyncDisposable("background", order);
     var viewer = new RecordingAsyncDisposable("viewer", order);
     var broadcaster = new RecordingAsyncDisposable("broadcaster", order);
     var lifetime = new ApplicationResourceLifetime(network, viewer, broadcaster);
@@ -1102,7 +1323,7 @@ public async Task DisposeAsyncStopsMonitorViewerAndBroadcasterAndIsIdempotent()
     await lifetime.DisposeAsync();
     await lifetime.DisposeAsync();
 
-    Assert.Equal(["network", "viewer", "broadcaster"], order);
+    Assert.Equal(["background", "viewer", "broadcaster"], order);
 }
 
 [Fact]
@@ -1110,14 +1331,14 @@ public async Task DisposeAsyncContinuesAfterFailureAndAggregatesAtEnd()
 {
     var order = new List<string>();
     var lifetime = new ApplicationResourceLifetime(
-        new ThrowingAsyncDisposable("network", order, new IOException("network")),
+        new ThrowingAsyncDisposable("background", order, new IOException("background")),
         new RecordingAsyncDisposable("viewer", order),
         new RecordingAsyncDisposable("broadcaster", order));
 
     var exception = await Assert.ThrowsAsync<AggregateException>(
         () => lifetime.DisposeAsync().AsTask());
 
-    Assert.Equal(["network", "viewer", "broadcaster"], order);
+    Assert.Equal(["background", "viewer", "broadcaster"], order);
     Assert.Single(exception.InnerExceptions);
 }
 
@@ -1153,37 +1374,46 @@ FakeNetworkChangeMonitor exposes RaiseAddressChanged and records disposal. Creat
 Run:
 
 ~~~powershell
-dotnet test tests/windows/LanScreen.Server.Core.Tests/LanScreen.Server.Core.Tests.csproj --filter "FullyQualifiedName~NetworkChangeCoordinatorTests|FullyQualifiedName~DualRoleSessionTests|FullyQualifiedName~ApplicationResourceLifetimeTests"
+dotnet test tests/windows/LanScreen.Server.Core.Tests/LanScreen.Server.Core.Tests.csproj --filter "FullyQualifiedName~BackgroundShareCoordinatorTests|FullyQualifiedName~DualRoleSessionTests|FullyQualifiedName~ApplicationResourceLifetimeTests"
 ~~~
 
-Expected: FAIL because the network-change, dual-role viewer, and application-lifetime production types do not exist.
+Expected: FAIL because the background-sharing, dual-role viewer, and application-lifetime production types do not exist.
 
-- [ ] **Step 3: Implement passive network-change monitoring**
+- [ ] **Step 3: Implement network-aware background sharing**
 
-SystemNetworkChangeMonitor wraps NetworkChange.NetworkAddressChanged and unsubscribes exactly once from Dispose. NetworkChangeCoordinator subscribes to INetworkChangeMonitor, serializes callbacks, and coalesces overlapping notifications. For each handled change it calls disconnectViewer and stopBroadcaster in that order, attempts the second action even if the first fails, and raises SessionsStopped once with sanitized failures. Disposing the coordinator unsubscribes the monitor, waits for an active callback, and prevents future stop actions.
+SystemNetworkChangeMonitor wraps NetworkChange.NetworkAddressChanged and unsubscribes exactly once from Dispose. BackgroundShareCoordinator subscribes to INetworkChangeMonitor, serializes callbacks, and coalesces overlapping notifications. EnableAndStartAsync sets AutoShareEnabled before attempting start so a missing hotspot can recover on the next address event. StopAndDisableAsync clears AutoShareEnabled before stopping so a later event cannot undo the user's manual stop.
+
+For each handled address change, call disconnectViewer and stopBroadcaster in that order, attempt both even after a failure, and call startBroadcaster only when AutoShareEnabled remains true. Raise NetworkHandled once with fixed state plus sanitized failure objects after all required actions. Disposing unsubscribes the monitor, waits for an active callback, prevents future actions, and never restarts after disposal.
 
 The coordinator only reacts to address notifications. It must not write adapter settings or invoke netsh, PowerShell networking cmdlets, route, DNS, proxy, VPN, Internet Connection Sharing, hotspot, or firewall APIs.
 
 - [ ] **Step 4: Compose production dependencies in App.OnStartup**
 
-Implement ApplicationResourceLifetime with an Interlocked one-time guard; dispose the network-change coordinator first, viewer second, and broadcaster third. If any disposal throws, continue disposing later resources and then throw one AggregateException containing the captured failures. Resolve one packaged FFmpeg path and pass it separately to ScreenCastHostFactory and FfmpegVideoDecoderFactory. Construct RemotePairingClient with an HttpClient that has a ten-second timeout, construct ScreenWebSocketClient, then construct RemoteViewerController and RemoteViewerViewModel. Pass both the existing ScreenCastController and new viewer view model into MainViewModel.
+Parse LaunchOptions and acquire `Local\BorayMstsc` with SingleInstanceLease before constructing application resources. If acquisition fails, call Shutdown without binding a port. Resolve the persistent-pair-code path under LocalApplicationData, load it with WindowsDpapiSecretProtector, and pass the returned code to ScreenCastController. Call CurrentUserStartupRegistration.EnsureRegistered with Environment.ProcessPath; registration failure is non-fatal and must surface only a fixed UI warning.
 
-Construct SystemNetworkChangeMonitor and NetworkChangeCoordinator with RemoteViewerController.DisconnectAsync and ScreenCastController.StopAsync delegates. Subscribe MainViewModel to SessionsStopped and show the fixed message `网络地址已变化，请重新连接并重新开始共享`; do not expose exception text in the UI. Store one ApplicationResourceLifetime that owns the coordinator and both role controllers.
+Implement ApplicationResourceLifetime with an Interlocked one-time guard; dispose the background-share coordinator first, viewer second, and broadcaster third. If any disposal throws, continue disposing later resources and then throw one AggregateException containing the captured failures. Resolve one packaged FFmpeg path and pass it separately to ScreenCastHostFactory and FfmpegVideoDecoderFactory. Construct RemotePairingClient with an HttpClient that has a ten-second timeout, construct ScreenWebSocketClient, then construct RemoteViewerController and RemoteViewerViewModel. Pass ScreenCastController, BackgroundShareCoordinator, the viewer view model, and fixed startup/persistence warnings into MainViewModel.
+
+Construct SystemNetworkChangeMonitor and BackgroundShareCoordinator with RemoteViewerController.DisconnectAsync, ScreenCastController.StopAsync, and ScreenCastController.StartAsync delegates. MainViewModel.StartAsync calls EnableAndStartAsync; StopAsync calls StopAndDisableAsync. On NetworkHandled, show `网络地址已变化，本机共享已自动重新启动；上游观看请手动重连` when Restarted with no failures, otherwise `网络地址已变化，请检查手机热点连接`; do not expose exception text. Store one ApplicationResourceLifetime that owns the coordinator and both role controllers.
+
+Create the MainWindow and tray before starting background sharing. If LaunchOptions.StartMinimized is false, show the window; otherwise leave it hidden. In both modes create a visible tray icon and start `EnableAndStartAsync` through one observed startup task whose exception is sent only to DiagnosticLog.
 
 - [ ] **Step 5: Make application exit ordered and idempotent**
 
 ExitAsync must:
 
 1. Guard against reentry with _isExiting.
-2. Await ApplicationResourceLifetime.DisposeAsync, which stops the coordinator and both role controllers in the tested order.
-3. Dispose HttpClient and tray icon in finally.
-4. Call Shutdown only after owned resources have stopped.
+2. Dispose WindowHotKeyController so no new restore callback begins.
+3. Await ApplicationResourceLifetime.DisposeAsync, which stops the coordinator and both role controllers in the tested order.
+4. Dispose HttpClient, SingleInstanceLease, and tray icon in finally.
+5. Call Shutdown only after owned resources have stopped.
 
 DiagnosticLog may record exception type, message, stack trace, and timestamp. It must not accept or serialize connection settings, pairing request bodies, bearer headers, video packets, or frames.
 
-- [ ] **Step 6: Update tray behavior**
+- [ ] **Step 6: Update tray and quick-show behavior**
 
-Keep 打开主窗口, 开始投屏, 停止投屏, and 退出. Upstream disconnection remains in the main window; do not add dynamic upstream items to the tray. The tray 退出 action must stop both roles.
+Keep 打开主窗口, 开始投屏, 停止投屏, and 退出. Upstream disconnection remains in the main window; do not add dynamic upstream items to the tray. Double-click and 打开主窗口 both call the same MainWindow.Restore method. The tray 退出 action stops both roles.
+
+WindowHotKeyController uses RegisterHotKey on the MainWindow handle with modifiers Control | Alt and virtual key B. Its HwndSource hook calls MainWindow.Restore only for its own hotkey ID. Registration failure records a fixed warning and leaves tray restore available. Dispose removes the hook and calls UnregisterHotKey exactly once. Do not register a system service, hide the process, remove the tray, or bypass security/monitoring software.
 
 - [ ] **Step 7: Run lifecycle and full Windows tests**
 
@@ -1196,16 +1426,16 @@ dotnet test LanScreen.sln --configuration Release -- "RunConfiguration.DotNetHos
 
 Expected: all protocol, server, viewer, decoder, and lifecycle tests pass with zero failures.
 
-- [ ] **Step 8: Commit Task 6**
+- [ ] **Step 8: Commit Task 7**
 
 ~~~powershell
 git add src/windows/LanScreen.Server src/windows/LanScreen.Server.Core tests/windows/LanScreen.Server.Core.Tests
-git commit -m "feat: run BorayMstsc as a dual-role Windows app"
+git commit -m "feat: run BorayMstsc in resilient background mode"
 ~~~
 
 ---
 
-### Task 7: Packaging, Documentation, and Automated Release Verification
+### Task 8: Packaging, Documentation, and Automated Release Verification
 
 **Files:**
 - Modify: scripts/build-all.ps1
@@ -1223,15 +1453,15 @@ git commit -m "feat: run BorayMstsc as a dual-role Windows app"
   - artifacts/android/BorayMstsc-release-unsigned.apk
   - artifacts/checksums.sha256
 
-- [ ] **Step 1: Add a failing FFmpeg decoder capability gate**
+- [ ] **Step 1: Record the build-script configuration exception and baseline decoder capability**
 
-Before changing the script, run:
+Do not use a source-text grep as a test. The user approved this PowerShell packaging change as a configuration TDD exception. Before changing the script, run the real bundled executable:
 
 ~~~powershell
-rg -n "Published FFmpeg does not expose H.264 decoding" scripts/build-all.ps1
+.tools/ffmpeg/ffmpeg.exe -hide_banner -decoders | Select-String -Pattern '^\s*V\S*\s+h264\s'
 ~~~
 
-Expected: no match and exit code 1.
+Expected: at least one H.264 video decoder line. The post-change behavior gate is the complete build in Step 4, which executes the published FFmpeg capability check.
 
 - [ ] **Step 2: Validate H.264 encoding and decoding in build-all.ps1**
 
@@ -1256,6 +1486,8 @@ README must include exact A, B, and C steps:
 
 docs/BUILD.md must retain the exact artifact names. docs/TESTING.md must add a three-end table with Pass, Fail, and NOT RUN states for the nine acceptance cases from the design spec.
 
+README must also document that BorayMstsc registers only the current user for login startup, starts minimized to a visible tray in `--autostart` mode, automatically starts local sharing, stores the stable pair code with Windows DPAPI, requires Windows user login, and can be restored with tray double-click or `Ctrl+Alt+B`. Document disabling startup through Windows Task Manager Startup Apps or deleting only the `BorayMstsc` value under the current-user Run key. Explicitly state that it does not configure auto-login, hide the process, or change network settings.
+
 - [ ] **Step 4: Run the complete build**
 
 Ensure no BorayMstsc or FFmpeg process is running from artifacts/windows, then run:
@@ -1276,7 +1508,14 @@ Expected:
 
 - [ ] **Step 5: Verify Windows viewer UI and process cleanup**
 
-Launch artifacts/windows/BorayMstsc.exe. Confirm the main title is BorayMstsc and both 共享本机屏幕 and 观看另一台电脑 sections exist. Close via the tray Exit command and run:
+Launch artifacts/windows/BorayMstsc.exe. Confirm the main title is BorayMstsc, both 共享本机屏幕 and 观看另一台电脑 sections exist, local sharing starts automatically, tray double-click restores the window, and `Ctrl+Alt+B` restores it after hiding. Then run:
+
+~~~powershell
+Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name BorayMstsc
+Test-Path (Join-Path $env:LOCALAPPDATA 'BorayMstsc\pair-code.dat')
+~~~
+
+Expected: the Run value is a quoted absolute BorayMstsc.exe path followed by `--autostart`, and the protected pair-code file exists. Do not print or decode the file. Close via the tray Exit command and run:
 
 ~~~powershell
 Get-Process BorayMstsc,ffmpeg -ErrorAction SilentlyContinue
@@ -1294,7 +1533,7 @@ Get-Content artifacts/checksums.sha256
 
 Expected: applicationId remains com.boray.lanscreen, application label is BorayMstsc, APK signature verification succeeds, and recomputed SHA-256 values match.
 
-- [ ] **Step 7: Commit Task 7**
+- [ ] **Step 7: Commit Task 8**
 
 ~~~powershell
 git add scripts/build-all.ps1 README.md docs/BUILD.md docs/TESTING.md artifacts/checksums.sha256
@@ -1303,7 +1542,7 @@ git commit -m "build: package BorayMstsc three-end sharing"
 
 ---
 
-### Task 8: Same-Hotspot Three-Device Acceptance
+### Task 9: Same-Hotspot Three-Device and Restart Acceptance
 
 **Files:**
 - Modify: docs/TESTING.md
@@ -1350,13 +1589,19 @@ With both streams active, on A and B run one HTTP probe and record success:
 curl.exe --silent --show-error --max-time 10 http://www.msftconnecttest.com/connecttest.txt
 ~~~
 
-Disconnect and reconnect the phone hotspot once. Pass only if both applications report disconnection without changing adapter, route, DNS, proxy, or VPN settings and can reconnect manually after the hotspot returns.
+Disconnect and reconnect the phone hotspot once. Pass only if both applications report disconnection without changing adapter, route, DNS, proxy, or VPN settings, each enabled local sharing service automatically listens again on its current private IPv4, and the upstream Windows viewing connection remains manual. If the hotspot assigns a different IPv4, use the newly displayed address; do not claim address persistence.
 
-- [ ] **Step 6: Run the 30-minute stability test**
+- [ ] **Step 6: Verify Windows restart and login startup**
+
+On A, visually note whether the current pair code remains the same without writing it into docs/TESTING.md. Restart Windows and log into the same user account. Pass only if BorayMstsc starts without opening the main window, remains visible in the tray and Task Manager, automatically starts local sharing when the hotspot address is available, and shows the same pair code when opened with `Ctrl+Alt+B`.
+
+From B, connect to A using A's current IPv4 and the previously known code. If the hotspot assigned a different IPv4, update only the address. Pass only if video resumes without generating or communicating a new pair code. Confirm the program did not configure Windows auto-login and cannot stream before the user logs in.
+
+- [ ] **Step 7: Run the 30-minute stability test**
 
 Every five minutes record BorayMstsc and ffmpeg CPU, working set, link status, and whether latency is growing. At the end, exit A and B through the tray and confirm no owned ffmpeg remains. Mark any unperformed check NOT RUN; do not infer a pass from automated tests.
 
-- [ ] **Step 7: Commit the acceptance record**
+- [ ] **Step 8: Commit the acceptance record**
 
 ~~~powershell
 git add docs/TESTING.md
@@ -1372,8 +1617,11 @@ git commit -m "test: record three-device hotspot acceptance"
 - [ ] Run Android testDebugUnitTest, lintDebug, assembleDebug, and assembleRelease.
 - [ ] Run scripts/build-all.ps1 from a clean artifacts directory.
 - [ ] Verify BorayMstsc.exe product metadata, window title, and dual-role controls.
+- [ ] Verify current-user Run registration, minimized tray startup, DPAPI pair-code reuse, single-instance behavior, tray double-click, and `Ctrl+Alt+B` restore.
+- [ ] Verify the process remains visible in Task Manager and no monitoring-evasion or hidden-service behavior was added.
 - [ ] Verify H.264 encoder and decoder capability in the bundled FFmpeg.
 - [ ] Verify APK applicationId, label, signature, and SDK levels.
 - [ ] Recompute every SHA-256 entry.
 - [ ] Report the three-device items as PASS, FAIL, or NOT RUN with dated evidence.
 - [ ] Request code review before merging the feature branch.
+- [ ] After final review and fixes, fetch `https://github.com/GOLDTEAM-BORAY/MimoRemote.git`, confirm remote `main` is not being rewritten, and push `HEAD` to `refs/heads/codex/boraymstsc-three-end` without `--force`.
