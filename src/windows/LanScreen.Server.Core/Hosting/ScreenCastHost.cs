@@ -10,7 +10,7 @@ using Microsoft.Extensions.Logging;
 
 namespace LanScreen.Server.Core.Hosting;
 
-public sealed class ScreenCastHost : IAsyncDisposable
+public sealed class ScreenCastHost : IScreenCastHost
 {
     private readonly PairingService _pairingService;
     private readonly StreamBroadcaster _broadcaster;

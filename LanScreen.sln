@@ -10,6 +10,8 @@ Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "LanScreen.Server.Core", "sr
 EndProject
 Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "LanScreen.Server.Core.Tests", "tests\windows\LanScreen.Server.Core.Tests\LanScreen.Server.Core.Tests.csproj", "{81E3CD76-830D-4A9F-972B-F03C2C2F02A1}"
 EndProject
+Project("{9A19103F-16F7-4668-BE54-9A1E7A4F7556}") = "LanScreen.Server", "src\windows\LanScreen.Server\LanScreen.Server.csproj", "{B092BF1A-62B8-41E4-B507-72693D0A4125}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -32,5 +34,9 @@ Global
 		{81E3CD76-830D-4A9F-972B-F03C2C2F02A1}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{81E3CD76-830D-4A9F-972B-F03C2C2F02A1}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{81E3CD76-830D-4A9F-972B-F03C2C2F02A1}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B092BF1A-62B8-41E4-B507-72693D0A4125}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B092BF1A-62B8-41E4-B507-72693D0A4125}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B092BF1A-62B8-41E4-B507-72693D0A4125}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B092BF1A-62B8-41E4-B507-72693D0A4125}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 EndGlobal

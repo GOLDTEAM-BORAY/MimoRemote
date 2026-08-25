@@ -1,0 +1,20 @@
+<Application x:Class="LanScreen.Server.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             ShutdownMode="OnExplicitShutdown">
+    <Application.Resources>
+        <SolidColorBrush x:Key="PageBackground" Color="#F3F6FA" />
+        <SolidColorBrush x:Key="CardBackground" Color="#FFFFFF" />
+        <SolidColorBrush x:Key="PrimaryBrush" Color="#146B73" />
+        <SolidColorBrush x:Key="PrimaryHoverBrush" Color="#0E555B" />
+        <SolidColorBrush x:Key="TextBrush" Color="#17202A" />
+        <SolidColorBrush x:Key="MutedTextBrush" Color="#607080" />
+        <Style TargetType="Button">
+            <Setter Property="Height" Value="42" />
+            <Setter Property="Padding" Value="20,0" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Cursor" Value="Hand" />
+        </Style>
+    </Application.Resources>
+</Application>
