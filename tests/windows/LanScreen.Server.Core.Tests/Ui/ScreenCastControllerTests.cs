@@ -43,6 +43,23 @@ public sealed class ScreenCastControllerTests
         Assert.False(controller.IsRunning);
     }
 
+    [Fact]
+    public async Task ViewerConnectionUpdatesVisibleStatus()
+    {
+        var host = new RecordingHost();
+        var controller = new ScreenCastController(
+            new FixedAddressProvider([IPAddress.Parse("192.168.43.20")]),
+            new FixedHostFactory(host),
+            "123456");
+
+        await controller.StartAsync(CancellationToken.None);
+        host.SetViewerConnected(true);
+        Assert.Equal("正在投屏", controller.StatusText);
+
+        host.SetViewerConnected(false);
+        Assert.Equal("等待手机连接", controller.StatusText);
+    }
+
     [Theory]
     [InlineData("000000")]
     [InlineData("123456")]
@@ -73,7 +90,11 @@ public sealed class ScreenCastControllerTests
 
     private sealed class RecordingHost : IScreenCastHost
     {
+        public event Action<bool>? ViewerConnectionChanged;
+
         public Uri BaseAddress { get; private set; } = new("http://127.0.0.1");
+
+        public bool IsViewerConnected { get; private set; }
 
         public int StartCount { get; private set; }
 
@@ -99,5 +120,11 @@ public sealed class ScreenCastControllerTests
         }
 
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+        public void SetViewerConnected(bool isConnected)
+        {
+            IsViewerConnected = isConnected;
+            ViewerConnectionChanged?.Invoke(isConnected);
+        }
     }
 }

@@ -39,6 +39,7 @@ class PairingClient(baseClient: OkHttpClient = OkHttpClient()) {
 
             override fun onResponse(call: Call, response: Response) {
                 response.use {
+                    if (call.isCanceled()) return
                     when (response.code) {
                         200 -> {
                             val token = runCatching {

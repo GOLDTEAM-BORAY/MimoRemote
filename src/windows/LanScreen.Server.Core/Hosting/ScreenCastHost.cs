@@ -23,7 +23,15 @@ public sealed class ScreenCastHost : IScreenCastHost
         _broadcaster = broadcaster ?? throw new ArgumentNullException(nameof(broadcaster));
     }
 
+    public event Action<bool>? ViewerConnectionChanged
+    {
+        add => _broadcaster.ViewerConnectionChanged += value;
+        remove => _broadcaster.ViewerConnectionChanged -= value;
+    }
+
     public Uri BaseAddress => _baseAddress ?? throw new InvalidOperationException("The screen-cast host is not running.");
+
+    public bool IsViewerConnected => _broadcaster.IsViewerConnected;
 
     public async Task StartAsync(IPAddress address, int port, CancellationToken cancellationToken)
     {

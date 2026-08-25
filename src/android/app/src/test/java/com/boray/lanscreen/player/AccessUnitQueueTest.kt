@@ -26,6 +26,12 @@ class AccessUnitQueueTest {
         queue.offer(packet(pts = 2_500_000, key = false))
 
         assertNull(queue.poll())
+
+        queue.offer(packet(pts = 2_600_000, key = false))
+        queue.offer(packet(pts = 3_000_000, key = true))
+
+        assertEquals(3_000_000, queue.poll()!!.presentationTimeUs)
+        assertNull(queue.poll())
     }
 
     private fun packet(pts: Long, key: Boolean) = VideoPacket(

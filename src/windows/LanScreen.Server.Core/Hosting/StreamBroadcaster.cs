@@ -25,6 +25,8 @@ public sealed class StreamBroadcaster
 
     public StreamSettings Settings { get; }
 
+    public event Action<bool>? ViewerConnectionChanged;
+
     public bool IsViewerConnected => Volatile.Read(ref _viewerCount) != 0;
 
     public bool TryAcquireViewer(out IDisposable? lease)
@@ -36,6 +38,7 @@ public sealed class StreamBroadcaster
         }
 
         lease = new ViewerLease(this);
+        ViewerConnectionChanged?.Invoke(true);
         return true;
     }
 
@@ -257,6 +260,7 @@ public sealed class StreamBroadcaster
     private void ReleaseViewer()
     {
         Volatile.Write(ref _viewerCount, 0);
+        ViewerConnectionChanged?.Invoke(false);
     }
 
     private sealed class ViewerLease : IDisposable

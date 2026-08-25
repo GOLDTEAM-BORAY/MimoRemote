@@ -60,12 +60,14 @@ public sealed class ScreenCastController : IAsyncDisposable
             }
 
             var host = _hostFactory.Create(PairCode);
+            host.ViewerConnectionChanged += Host_ViewerConnectionChanged;
             try
             {
                 await host.StartAsync(address, DefaultPort, cancellationToken).ConfigureAwait(false);
             }
             catch
             {
+                host.ViewerConnectionChanged -= Host_ViewerConnectionChanged;
                 await host.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
@@ -73,7 +75,7 @@ public sealed class ScreenCastController : IAsyncDisposable
             _host = host;
             AddressText = $"{address}:{DefaultPort}";
             IsRunning = true;
-            StatusText = "等待手机连接";
+            StatusText = host.IsViewerConnected ? "正在投屏" : "等待手机连接";
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -105,6 +107,7 @@ public sealed class ScreenCastController : IAsyncDisposable
         {
             if (host is not null)
             {
+                host.ViewerConnectionChanged -= Host_ViewerConnectionChanged;
                 await host.StopAsync(cancellationToken).ConfigureAwait(false);
                 await host.DisposeAsync().ConfigureAwait(false);
             }
@@ -133,6 +136,17 @@ public sealed class ScreenCastController : IAsyncDisposable
     }
 
     private static IPAddress? SelectAddress(IReadOnlyList<IPAddress> addresses) => addresses.FirstOrDefault();
+
+    private void Host_ViewerConnectionChanged(bool isConnected)
+    {
+        if (!IsRunning)
+        {
+            return;
+        }
+
+        StatusText = isConnected ? "正在投屏" : "等待手机连接";
+        NotifyStateChanged();
+    }
 
     private void NotifyStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 }

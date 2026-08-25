@@ -5,9 +5,14 @@ import java.util.ArrayDeque
 
 class AccessUnitQueue(private val maxDurationUs: Long) {
     private val packets = ArrayDeque<VideoPacket>()
+    private var waitingForKeyFrame = true
 
     @Synchronized
     fun offer(packet: VideoPacket) {
+        if (waitingForKeyFrame) {
+            if (!packet.isKeyFrame) return
+            waitingForKeyFrame = false
+        }
         packets.addLast(packet)
         trimBacklog()
         (this as java.lang.Object).notifyAll()
@@ -27,6 +32,7 @@ class AccessUnitQueue(private val maxDurationUs: Long) {
     @Synchronized
     fun clear() {
         packets.clear()
+        waitingForKeyFrame = true
         (this as java.lang.Object).notifyAll()
     }
 
@@ -43,6 +49,7 @@ class AccessUnitQueue(private val maxDurationUs: Long) {
 
         if (newestKeyFrameIndex <= 0) {
             packets.clear()
+            waitingForKeyFrame = true
             return
         }
 

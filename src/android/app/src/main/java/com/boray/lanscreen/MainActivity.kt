@@ -42,6 +42,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var pendingSyncPacket: VideoPacket? = null
     private var streamMetadata: StreamMetadata? = null
     private var surfaceReady = false
+    private var streamActive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,7 +64,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onStop() {
         super.onStop()
         if (!isChangingConfigurations &&
-            (playerView.visibility == View.VISIBLE || pairingCall != null)
+            (streamActive || pairingCall != null)
         ) {
             disconnect("应用进入后台，投屏已断开")
         }
@@ -148,6 +149,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun openStream(settings: PairingSettings, token: String) {
+        streamActive = true
         screenWebSocket.connect(settings.host, settings.port, token, object : ScreenStreamListener {
             override fun onConnected(metadata: StreamMetadata) {
                 runOnUiThread {
@@ -193,6 +195,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private fun disconnect(message: String) {
         pairingCall?.cancel()
         pairingCall = null
+        streamActive = false
         screenWebSocket.disconnect()
         decoder?.stop()
         decoder = null
